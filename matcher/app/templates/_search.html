@@ -1,0 +1,9 @@
+<form method="get" class="filters">
+  <label>COL no. <input name="col_no" value="{{ q.col_no }}" placeholder="COL-10001"></label>
+  <label>Bank txn ID <input name="txn_id" value="{{ q.txn_id }}"></label>
+  <label>Amount <input name="amount" value="{{ q.amount }}" placeholder="750000.00"></label>
+  <label>Date <input type="date" name="day" value="{{ q.day }}"></label>
+  <button type="submit">Search</button>
+  <a href="?">Clear</a>
+</form>
+{% if error %}<p class="error">{{ error }}</p>{% endif %}

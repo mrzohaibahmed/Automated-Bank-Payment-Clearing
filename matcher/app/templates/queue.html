@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+{% block title %}Review queue{% endblock %}
+{% block content %}
+<h1>Review queue</h1>
+<p class="tabs">
+  {% for s in ["OPEN", "RESOLVED", "ALL"] %}
+    <a href="/review?status={{ s }}" class="{% if s == tab %}on{% endif %}">{{ s|capitalize }}</a>
+  {% endfor %}
+</p>
+{% if items %}
+<table>
+  <thead><tr><th>Priority</th><th>Reason</th><th>Bank</th><th>Account</th><th class="r">Amount</th>
+    <th>Value date</th><th>Bank txn</th><th>Received</th><th>Status</th></tr></thead>
+  <tbody>
+  {% for i in items %}
+    <tr class="{% if i.priority == 'HIGH' %}row-high{% endif %}">
+      <td><span class="pill {{ i.priority|lower }}">{{ i.priority }}</span></td>
+      <td><a href="/review/{{ i.review_id }}">{{ i.reason_code }}</a></td>
+      <td>{{ i.bank }}</td><td>{{ i.account_no }} {{ i.account_type or "" }}</td>
+      <td class="r">{{ i.amount|money }}</td><td>{{ i.value_date or "" }}</td>
+      <td class="mono">{{ i.txn_id }}</td><td>{{ i.created_at|pkt }}</td>
+      <td>{{ i.status }}{% if i.resolution %} · {{ i.resolution }}{% endif %}</td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% else %}
+<p class="muted">Nothing here.</p>
+{% endif %}
+{% endblock %}

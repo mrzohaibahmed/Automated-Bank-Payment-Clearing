@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% block title %}Statement {{ run.bank }} {{ run.account_no }}{% endblock %}
+{% block content %}
+<p><a href="/reconciliation?day={{ run.statement_date.isoformat() }}">&larr; Reconciliation for {{ run.statement_date }}</a></p>
+<h1>{{ run.bank }} {{ run.account_no }} ({{ run.account_type }}) <small>statement for {{ run.statement_date }}</small></h1>
+<p class="muted">File {{ run.file_name }}, imported {{ run.imported_at|pkt }} by {{ run.imported_by }}.
+  SHA-256 <span class="mono">{{ run.file_sha256[:16] }}…</span></p>
+
+<div class="tiles">
+  <div class="tile"><span class="num">{{ run.credits_total|money }}</span>bank statement credits ({{ run.credits_n }})</div>
+  <div class="tile"><span class="num">{{ totals.cleared_total|money }}</span>system cleared ({{ totals.cleared_n }})</div>
+  <div class="tile {% if gap != 0 %}high{% endif %}"><span class="num {% if gap == 0 %}eq{% else %}neq{% endif %}">
+    {% if gap == 0 %}Equal{% else %}{{ gap|money }}{% endif %}</span>difference</div>
+  <div class="tile"><span class="num">{{ run.matched_n }}</span>lines matched</div>
+  <div class="tile {% if run.differences_n %}high{% endif %}"><span class="num">{{ run.differences_n }}</span>differences</div>
+</div>
+
+<table>
+  <thead><tr><th>Line</th><th>Ref</th><th>Type</th><th class="r">Amount</th><th>Cheque</th>
+    <th>Description</th><th>Result</th><th>Review item</th></tr></thead>
+  <tbody>
+  {% for ln in lines %}
+    <tr class="{% if ln.result not in ('MATCHED', 'NOT_CHECKED') %}row-diff{% endif %}">
+      <td>{{ ln.line_no or "not on statement" }}</td><td class="mono">{{ ln.txn_ref }}</td>
+      <td>{{ ln.line_type }}</td><td class="r">{{ ln.amount|money }}</td><td>{{ ln.cheque_no or "" }}</td>
+      <td>{{ ln.description or "" }}</td>
+      <td><b class="result-{{ ln.result }}">{{ ln.result }}</b>{% if ln.detail and ln.result != "MATCHED" %}<br><span class="muted">{{ ln.detail }}</span>{% endif %}</td>
+      <td>{% for it in items.get(ln.txn_ref, []) %}<a href="/review/{{ it.review_id }}">#{{ it.review_id }}</a> {{ it.status }}<br>{% endfor %}</td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endblock %}
