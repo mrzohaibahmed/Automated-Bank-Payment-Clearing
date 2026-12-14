@@ -87,7 +87,8 @@ def login(username: str, password: str) -> tuple[str, dict]:
 
         token = secrets.token_urlsafe(32)
         session = {"csrf_token": secrets.token_urlsafe(32), "username": user["username"],
-                   "full_name": user["full_name"], "role": user["role"]}
+                   "full_name": user["full_name"], "role": user["role"],
+                   "must_change_password": user["must_change_password"]}
         with db.transaction(conn):
             db.delete_expired_sessions(conn, _iso(now))
             db.create_session(conn, token_hash=_token_hash(token), username=user["username"],
@@ -119,6 +120,43 @@ def logout(token: str | None, username: str | None) -> None:
             db.delete_session(conn, _token_hash(token))
             if username:
                 db.add_audit(conn, actor=username, action="LOGOUT", decision="NONE", reason="Logged out")
+    finally:
+        conn.close()
+
+
+def temporary_password() -> str:
+    """A random temporary password like 'k7Qm-2xPa-Rt9w-Lc4e' (easy to read out, 19 chars)."""
+    alphabet = "abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"   # no 0/O, 1/l/I
+    return "-".join("".join(secrets.choice(alphabet) for _ in range(4)) for _ in range(4))
+
+
+class PasswordChangeError(Exception):
+    pass
+
+
+def change_password(token: str, current: str, new: str, repeat: str) -> None:
+    """The logged-in user changes their own password. Other sessions of theirs end;
+    this one stays. Raises PasswordChangeError (nothing changed)."""
+    conn = db.connect()
+    try:
+        with db.transaction(conn):
+            session = db.get_session(conn, _token_hash(token), _iso(datetime.now(timezone.utc)))
+            if session is None:
+                raise PasswordChangeError("Your session has ended. Please log in again.")
+            user = db.get_user(conn, session["username"])
+            if not verify_password(current or "", user["password_hash"]):
+                raise PasswordChangeError("Current password is wrong. Nothing was changed.")
+            if new != repeat:
+                raise PasswordChangeError("The new passwords don't match. Nothing was changed.")
+            if len(new) < MIN_PASSWORD_LENGTH:
+                raise PasswordChangeError(f"The new password must be at least {MIN_PASSWORD_LENGTH} "
+                                          "characters. Nothing was changed.")
+            if new == current:
+                raise PasswordChangeError("The new password must be different from the current one.")
+            db.set_password_hash(conn, user["username"], hash_password(new), must_change_password=False)
+            ended = db.delete_other_sessions(conn, user["username"], _token_hash(token))
+            db.add_audit(conn, actor=user["username"], action="PASSWORD_CHANGED", decision="NONE",
+                         reason=f"Changed own password; {ended} other session(s) ended")
     finally:
         conn.close()
 

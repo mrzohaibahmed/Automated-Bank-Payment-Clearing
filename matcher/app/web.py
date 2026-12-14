@@ -39,8 +39,17 @@ def _cookie_args() -> dict[str, Any]:
     return {"httponly": True, "samesite": "strict", "path": "/"}
 
 
-def _current(request: Request) -> dict | None:
+def _raw_session(request: Request) -> dict | None:
     return auth.session_for(request.cookies.get(auth.COOKIE_NAME))
+
+
+def _current(request: Request) -> dict | None:
+    """The session for every normal page. A user with a temporary password gets None,
+    so every page sends them to /login, which forwards them to /change-password."""
+    session = _raw_session(request)
+    if session and session["must_change_password"]:
+        return None
+    return session
 
 
 def _to_login() -> RedirectResponse:
@@ -92,7 +101,11 @@ def home() -> RedirectResponse:
 
 
 @router.get("/login", response_class=HTMLResponse, include_in_schema=False)
-def login_page(request: Request) -> HTMLResponse:
+def login_page(request: Request) -> Response:
+    session = _raw_session(request)
+    if session:
+        return RedirectResponse("/change-password" if session["must_change_password"] else "/dashboard",
+                                status_code=303)
     token = secrets.token_urlsafe(32)
     resp = _render(request, "login.html", None, login_csrf=token, error=None)
     resp.set_cookie(LOGIN_CSRF_COOKIE, token, max_age=1800, **_cookie_args())
@@ -107,10 +120,11 @@ async def login_submit(request: Request, username: str = Form(""), password: str
         return _render(request, "login.html", None, 403, login_csrf=cookie or "",
                        error="The form expired. Please try again.")
     try:
-        token, _ = await run_in_threadpool(auth.login, username, password)
+        token, session = await run_in_threadpool(auth.login, username, password)
     except auth.LoginError as exc:
         return _render(request, "login.html", None, 401, login_csrf=cookie, error=str(exc))
-    resp = RedirectResponse("/dashboard", status_code=303)
+    resp = RedirectResponse("/change-password" if session["must_change_password"] else "/dashboard",
+                            status_code=303)
     resp.set_cookie(auth.COOKIE_NAME, token, max_age=auth.SESSION_HOURS * 3600, **_cookie_args())
     resp.delete_cookie(LOGIN_CSRF_COOKIE, path="/")
     return resp
@@ -118,12 +132,37 @@ async def login_submit(request: Request, username: str = Form(""), password: str
 
 @router.post("/logout", include_in_schema=False)
 def logout(request: Request, csrf: str = Form("")) -> Response:
-    session = _current(request)
+    session = _raw_session(request)
     if session and auth.csrf_ok(session, csrf):
         auth.logout(request.cookies.get(auth.COOKIE_NAME), session["username"])
     resp = _to_login()
     resp.delete_cookie(auth.COOKIE_NAME, path="/")
     return resp
+
+
+# ---------------------------------------------------------------- change password
+@router.get("/change-password", response_class=HTMLResponse, include_in_schema=False)
+def change_password_page(request: Request) -> Response:
+    session = _raw_session(request)
+    if not session:
+        return _to_login()
+    return _render(request, "change_password.html", session, error=None)
+
+
+@router.post("/change-password", include_in_schema=False)
+def change_password_submit(request: Request, csrf: str = Form(""), current: str = Form(""),
+                           new: str = Form(""), repeat: str = Form("")) -> Response:
+    session = _raw_session(request)
+    if not session:
+        return _to_login()
+    if not auth.csrf_ok(session, csrf):
+        return _render(request, "change_password.html", session, 403,
+                       error="Security check failed. Nothing was changed.")
+    try:
+        auth.change_password(request.cookies.get(auth.COOKIE_NAME), current, new, repeat)
+    except auth.PasswordChangeError as exc:
+        return _render(request, "change_password.html", session, 400, error=str(exc))
+    return RedirectResponse("/dashboard", status_code=303)
 
 
 # ---------------------------------------------------------------- dashboard

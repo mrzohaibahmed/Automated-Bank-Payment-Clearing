@@ -364,7 +364,7 @@ def run(db_path, data: bytes, actor="ali"):
     (b"date,bank\n2026-12-09,ABL\n", "header"),
     (HEADER.encode(), "no lines"),
     (statement(("X1", "CREDIT", "1.00", None), account="9999"), "not one of the company"),
-    (statement(("X1", "CREDIT", "1,000.00", None)), "amount"),
+    (statement(("X1", "CREDIT", '"1,000.00"', None)), "amount"),     # quoted, as Excel writes it
     (statement(("X1", "CREDIT", "1.001", None)), "amount"),
     (statement(("X1", "CREDIT", "0", None)), "amount"),
     (statement(("X1", "DEBIT", "1.00", None)), "type"),

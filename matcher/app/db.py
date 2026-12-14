@@ -112,8 +112,13 @@ def _existing_users(p: Path) -> list[dict[str, Any]]:
     old = sqlite3.connect(p)
     old.row_factory = sqlite3.Row
     try:
-        return [dict(r) for r in old.execute(
-            "SELECT username, full_name, password_hash, role, active, created_at FROM users")]
+        try:
+            return [dict(r) for r in old.execute(
+                "SELECT username, full_name, password_hash, role, active, must_change_password, "
+                "created_at FROM users")]
+        except sqlite3.OperationalError:       # database from before must_change_password
+            return [{**dict(r), "must_change_password": 0} for r in old.execute(
+                "SELECT username, full_name, password_hash, role, active, created_at FROM users")]
     except sqlite3.Error:
         return []
     finally:
@@ -161,8 +166,9 @@ def reset_database(path: Path | str | None = None, keep_users: bool = True) -> d
             with transaction(conn):
                 for u in users:
                     conn.execute(
-                        "INSERT INTO users (username, full_name, password_hash, role, active, created_at) "
-                        "VALUES (:username, :full_name, :password_hash, :role, :active, :created_at)", u)
+                        "INSERT INTO users (username, full_name, password_hash, role, active, "
+                        "must_change_password, created_at) VALUES (:username, :full_name, "
+                        ":password_hash, :role, :active, :must_change_password, :created_at)", u)
         finally:
             conn.close()
     stats["users_kept"] = len(users)
@@ -447,11 +453,30 @@ def count_rows(conn: sqlite3.Connection, table: str) -> int:
 # ================================================================ review page
 # ---------------------------------------------------------------- users + sessions
 def create_user(conn: sqlite3.Connection, *, username: str, full_name: str, password_hash: str,
-                role: str, created_at: str) -> None:
+                role: str, created_at: str, must_change_password: bool = False) -> None:
     conn.execute(
-        "INSERT INTO users (username, full_name, password_hash, role, active, created_at) "
-        "VALUES (:u, :n, :h, :r, 1, :at)",
-        {"u": username, "n": full_name, "h": password_hash, "r": role, "at": created_at})
+        "INSERT INTO users (username, full_name, password_hash, role, active, must_change_password, "
+        "created_at) VALUES (:u, :n, :h, :r, 1, :m, :at)",
+        {"u": username, "n": full_name, "h": password_hash, "r": role,
+         "m": 1 if must_change_password else 0, "at": created_at})
+
+
+def set_password_hash(conn: sqlite3.Connection, username: str, password_hash: str,
+                      must_change_password: bool = False) -> int:
+    """Replace a user's password hash. Returns rows changed (0 = no such user)."""
+    return conn.execute(
+        "UPDATE users SET password_hash = :h, must_change_password = :m WHERE username = :u",
+        {"h": password_hash, "m": 1 if must_change_password else 0, "u": username}).rowcount
+
+
+def delete_other_sessions(conn: sqlite3.Connection, username: str, keep_token_hash: str) -> int:
+    return conn.execute("DELETE FROM sessions WHERE username = :u AND token_hash <> :t",
+                        {"u": username, "t": keep_token_hash}).rowcount
+
+
+def delete_sessions_for_user(conn: sqlite3.Connection, username: str) -> int:
+    """Log a user out everywhere."""
+    return conn.execute("DELETE FROM sessions WHERE username = :u", {"u": username}).rowcount
 
 
 def get_user(conn: sqlite3.Connection, username: str) -> dict[str, Any] | None:
@@ -470,7 +495,8 @@ def create_session(conn: sqlite3.Connection, *, token_hash: str, username: str, 
 def get_session(conn: sqlite3.Connection, token_hash: str, now: str) -> dict[str, Any] | None:
     """A live session for an active user, or None."""
     row = conn.execute(
-        "SELECT s.token_hash, s.csrf_token, s.expires_at, u.username, u.full_name, u.role "
+        "SELECT s.token_hash, s.csrf_token, s.expires_at, u.username, u.full_name, u.role, "
+        "u.must_change_password "
         "FROM sessions s JOIN users u ON u.username = s.username "
         "WHERE s.token_hash = :t AND s.expires_at > :now AND u.active = 1",
         {"t": token_hash, "now": now}).fetchone()

@@ -25,9 +25,12 @@ matcher/app/webhooks.py  The webhook endpoint: checks, then save + match
 matcher/app/security.py  HMAC-SHA256 signature and timestamp checks
 matcher/app/adapters.py  One adapter per bank: its JSON -> our BankTxn
 matcher/app/fakebank.py  Fake bank simulator (sends signed test notifications)
-matcher/app/web.py       Finance review page (login, dashboard, queue, cleared, audit)
+matcher/app/web.py       Finance pages (login, dashboard, queue, cleared, audit,
+                         reconciliation, and the Test Bank page in dev only)
 matcher/app/auth.py      Password hashing, sessions, CSRF, login lockout
-matcher/app/review.py    The finance actions: clear / reject / reversal handled
+matcher/app/review.py    The finance actions: clear / reject / reversal handled /
+                         record reversed in Oracle / close difference
+matcher/app/recon.py     Daily bank statement reconciliation (CSV import + compare)
 matcher/app/templates/   HTML pages (Jinja2); matcher/app/static/ holds the CSS
 matcher/tests/           pytest suite
 .env                     Per-bank webhook secrets (created by make-env; never commit)
@@ -92,6 +95,17 @@ python -m pytest -v
 
 Each test builds its own temporary database, so the tests never touch `db\dev.sqlite`.
 
+## Start and stop with a double-click
+
+- **start.bat** starts the server in its own window ("Payment Clearing server") and opens
+  http://127.0.0.1:8000 in your browser. On the first run it also creates `.env` and the
+  database if they are missing, and reminds you to create a login if there is none.
+  If the server is already running, it just opens the browser.
+- **stop.bat** stops the server. It only stops the Python process running this app on
+  port 8000; any other program using that port is left alone.
+
+The server only listens on this computer (127.0.0.1), not on the office network.
+
 ## Start the matcher
 
 ```powershell
@@ -145,6 +159,12 @@ while you type). Passwords are stored only as scrypt hashes. Logins are kept whe
 | VIEWER | See every page |
 | APPROVER | Everything a VIEWER can, plus act on review items |
 
+To change a password (the user is logged out everywhere and must log in again):
+
+```powershell
+python -m app.manage set-password USERNAME
+```
+
 ### Open it
 
 Start the matcher (`uvicorn app.main:app --port 8000`) and open **http://localhost:8000**
@@ -157,14 +177,18 @@ in a browser, then log in.
 | Review item | The bank transaction (with its raw message) beside the REMITTED records on that account with exactly that amount. "engine" marks the records the matching engine shortlisted, and green cells show a cheque number or reference that matches. The bottom of the page shows the transaction's full history. |
 | Cleared | Cleared records (automatic and manual). Search by COL no., bank txn ID, amount or date. Read-only. |
 | Audit log | Every event, including logins and rejected webhook calls. Same search fields. Read-only. |
+| Reconciliation | Per account for one value date: the bank statement's credit total next to the system's cleared total, with **= Equal** or the difference, plus lines matched, differences found and differences still open. Upload a statement here (APPROVER). |
+| Test bank (dev only) | Only when `APP_ENV=dev`: send signed test payments through the real webhook, and reset the demo data. See below. |
 
 ### Actions on a review item (APPROVER only, comment required)
 
 | Action | Shown for | What it does, in one transaction |
 |---|---|---|
 | Clear against this record | Credits with at least one REMITTED record of exactly the same amount on that account | Clears the chosen record with `cleared_by` set to your username, marks the bank transaction CLEARED, resolves the item and writes `MANUAL_CLEAR` to the audit log |
-| Reject / not ours | Any open item | Resolves the item without clearing anything. The bank transaction becomes IGNORED and `MANUAL_REJECT` is written to the audit log. |
-| Mark reversal handled | Returned cheques linked to one record | Sets that record to REVERSED, resolves the item and writes `REVERSAL_HANDLED` to the audit log |
+| Reject / not ours | Any open item except reconciliation differences on webhook transactions | Resolves the item without clearing anything. The bank transaction becomes IGNORED and `MANUAL_REJECT` is written to the audit log. |
+| Mark reversal handled | Returned cheques linked to one record | Resolves the item with your comment and writes `REVERSAL_HANDLED`. **It does not change the record's status.** |
+| Record reversed in Oracle | Returned cheques, and reconciliation differences whose record is CLEARED; **also after the item is resolved** | Needs the **Oracle reversal reference** and a comment. Sets the record to REVERSED with `reversed_at`, `reversed_by` and `reversal_ref`, and writes `RECORD_REVERSED`. This is the only way a record becomes REVERSED; the database refuses REVERSED without a reference. It leaves the review item as it is. |
+| Close difference (explained) | Reconciliation differences | Resolves the item with your explanation (`DIFFERENCE_EXPLAINED`). Changes nothing else. |
 
 Protections:
 
@@ -191,6 +215,61 @@ Each command prints what was sent and what the matcher answered. `scenario` expe
 seed data, so run `python -m app.manage reset-db` before it. Stop the matcher first,
 because reset-db deletes the database file.
 
+## Daily statement reconciliation
+
+Each bank sends a statement per account per day. Import it as a CSV with this header:
+
+```
+statement_date,bank,account_no,txn_ref,value_date,type,amount,cheque_no,description
+```
+
+`type` is CREDIT, CHEQUE_RETURNED or OTHER_DEBIT (bank charges; listed but not compared).
+`amount` is like `750000.00`. One file covers one company account and one date. A file
+with any error is refused whole and nothing is imported.
+
+Each statement line is matched to a webhook transaction by bank + `txn_ref` = bank txn ID.
+Every difference becomes a **HIGH** review item:
+
+| Difference | Meaning | What finance can do |
+|---|---|---|
+| `RECON_MISSING_WEBHOOK` | On the statement, never received by webhook. Saved as a bank transaction with `source = STATEMENT`; never cleared automatically. | Clear it against a record: **same rules as any manual clear** (still REMITTED, same bank, account and account type, exactly the same amount). Or reject / not ours. |
+| `RECON_NOT_IN_STATEMENT` | Received by webhook, not on the statement | If it cleared a record and the money never arrived: reverse in Oracle, then "Record reversed in Oracle". Then close the difference. |
+| `RECON_AMOUNT_MISMATCH` | Same reference, different amount | Investigate with the bank; reverse if needed; close with an explanation. |
+| `RECON_DETAIL_MISMATCH` | Same reference and amount; different type, cheque no., value date or account | Close with an explanation. |
+
+Importing the same statement again is safe: it never creates a second review item for the
+same transaction and difference.
+
+The per-account summary shows the **bank statement credit total next to the system's cleared
+total** (records cleared automatically or manually against credits on that account with that
+value date). It is worked out live, so it moves to **= Equal** as finance resolves the differences.
+
+From the command line (the fake bank can write test statements, with deliberate differences):
+
+```powershell
+python -m app.fakebank statement --date 2026-12-11 --differences   # writes statements\2026-12-11\*.csv
+python -m app.manage reconcile --date 2026-12-11                    # imports them, prints the summary
+```
+
+Or upload one CSV at a time on the Reconciliation page.
+
+## Test Bank page and Reset demo data (development only)
+
+Both exist only when `.env` (or the environment) has `APP_ENV=dev`. This is checked on every
+request: with `APP_ENV` unset or anything else, `/testbank` answers 404 and the menu link is
+hidden. `make-env` writes `APP_ENV=dev` for a laptop; **delete that line on any production
+or shared server.** A brown bar at the top of every page shows when dev mode is on.
+
+- **Send payment:** pick a company account, amount, cheque no., date and type; or pick a seed
+  record; or pick a tricky case. The page signs the message with that bank's secret, in that
+  bank's own format, and sends it to the real webhook over HTTP. It then shows the decision.
+  Any logged-in user can send.
+- **Reset demo data (APPROVER, tick to confirm):** puts the database back to the fresh seed in
+  one transaction: every bank transaction, review item, reconciliation and audit row is
+  removed and the seed is reloaded and self-checked. Logins and sessions stay, so you remain
+  logged in and the server keeps running. If the self-check fails, nothing changes. The new
+  audit log starts with a `DEMO_RESET` row naming who did it.
+
 ## Rules this prototype follows
 
 - **Money** is `Decimal` in Python and integer paisa in SQLite. Floats are refused. Amounts
@@ -198,6 +277,7 @@ because reset-db deletes the database file.
 - **The database enforces these rules** even if the code has a bug:
   - a bank transaction is identified by **bank + txn_id** and stored only once;
   - a CLEARED record must have `cleared_at`, `cleared_by`, `matched_bank` and `matched_txn_id`;
+  - a REVERSED record must have `reversed_at`, `reversed_by` and an Oracle `reversal_ref`;
   - one bank transaction can clear at most one collection;
   - `AUDIT_LOG` can't be updated or deleted;
   - STRICT tables refuse a fractional or text value in an amount column.

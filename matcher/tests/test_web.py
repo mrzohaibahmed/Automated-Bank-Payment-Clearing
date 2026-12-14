@@ -478,3 +478,97 @@ def test_reset_db_keeps_users(db_path):
     stats = db.reset_database(db_path)
     assert stats["users_kept"] == 1
     assert q(db_path, "SELECT username FROM users")[0][0] == "omar"
+
+
+def test_set_password_command(web, db_path):
+    c = client_for("ali")
+    assert c.get("/dashboard").status_code == 200
+    r = run_manage(db_path, "set-password", "ali", stdin="a brand new password\n")
+    assert r.returncode == 0, r.stderr
+    assert c.get("/dashboard").status_code == 303            # logged out everywhere
+    assert login(client_for(None), "ali", PASSWORD).status_code == 401
+    assert login(client_for(None), "ali", "a brand new password").status_code == 303
+    assert q(db_path, "SELECT COUNT(*) FROM audit_log WHERE action = 'PASSWORD_CHANGED' "
+                      "AND reason LIKE 'Password changed for user ali;%'")[0][0] == 1
+
+
+def test_set_password_refuses_short_password_and_unknown_user(web, db_path):
+    before = q(db_path, "SELECT password_hash FROM users WHERE username = 'ali'")[0][0]
+    assert run_manage(db_path, "set-password", "ali", stdin="short\n").returncode == 2
+    assert run_manage(db_path, "set-password", "nobody", stdin="a long enough password\n").returncode == 1
+    assert q(db_path, "SELECT password_hash FROM users WHERE username = 'ali'")[0][0] == before
+
+
+
+# ---------------------------------------------------------------- temporary passwords
+def temp_password(result) -> str:
+    return re.search(r"[Tt]emporary password(?: for \S+)?: (\S+)", result.stdout).group(1)
+
+
+def test_create_user_with_temporary_password_must_change_it(db_path, monkeypatch):
+    monkeypatch.setenv("SQLITE_PATH", str(db_path))
+    r = run_manage(db_path, "create-user", "zara", "--role", "APPROVER", "--name", "Zara", "--temporary")
+    assert r.returncode == 0, r.stderr
+    temp = temp_password(r)
+    assert len(temp) == 19 and q(db_path, "SELECT must_change_password FROM users WHERE username='zara'")[0][0] == 1
+
+    c = client_for(None)
+    r = login(c, "zara", temp)
+    assert r.status_code == 303 and r.headers["location"] == "/change-password"
+    for path in ("/dashboard", "/review", "/cleared", "/audit", "/reconciliation"):   # every page blocked
+        assert c.get(path).headers["location"] == "/login", path
+    assert c.get("/login").headers["location"] == "/change-password"
+    page = c.get("/change-password").text
+    assert "temporary password" in page and 'href="/review"' not in page
+    token = re.search(r'name="csrf" value="([^"]+)"', page).group(1)
+
+    def change(cur, new, rep, tok=token):
+        return c.post("/change-password", data={"csrf": tok, "current": cur, "new": new, "repeat": rep})
+    assert change("wrong password", "my own password 1", "my own password 1").status_code == 400
+    assert change(temp, "my own password 1", "different password").status_code == 400
+    assert change(temp, "short", "short").status_code == 400
+    assert change(temp, temp, temp).status_code == 400
+    assert change(temp, "my own password 1", "my own password 1", tok="bad").status_code == 403
+    assert q(db_path, "SELECT must_change_password FROM users WHERE username='zara'")[0][0] == 1
+
+    r = change(temp, "my own password 1", "my own password 1")
+    assert r.status_code == 303 and r.headers["location"] == "/dashboard"
+    assert c.get("/dashboard").status_code == 200                       # same session, now allowed
+    assert q(db_path, "SELECT must_change_password FROM users WHERE username='zara'")[0][0] == 0
+    assert login(client_for(None), "zara", temp).status_code == 401
+    assert login(client_for(None), "zara", "my own password 1").status_code == 303
+    assert q(db_path, "SELECT COUNT(*) FROM audit_log WHERE action = 'PASSWORD_CHANGED' AND actor = 'zara'")[0][0] == 1
+
+
+def test_temporary_password_user_cannot_act_on_items(web, db_path):
+    r = run_manage(db_path, "set-password", "ali", "--temporary")
+    c = client_for(None)
+    assert login(c, "ali", temp_password(r)).status_code == 303
+    token = re.search(r'name="csrf" value="([^"]+)"', c.get("/change-password").text).group(1)
+    rid = web["MZN-A"]
+    r = c.post(f"/review/{rid}/clear", data={"csrf": token, "col_no": "COL-10037", "comment": "x"})
+    assert r.status_code == 303 and r.headers["location"] == "/login"
+    assert status(db_path, "COL-10037") == "REMITTED"
+
+
+def test_set_password_temporary_logs_user_out(web, db_path):
+    c = client_for("ali")
+    r = run_manage(db_path, "set-password", "ali", "--temporary")
+    assert r.returncode == 0 and "Temporary password for ali" in r.stdout
+    assert c.get("/dashboard").status_code == 303
+    assert login(client_for(None), "ali", PASSWORD).status_code == 401
+
+
+def test_change_own_password_ends_other_sessions(web, db_path):
+    a, b = client_for("ali"), client_for("ali")
+    token = re.search(r'name="csrf" value="([^"]+)"', a.get("/change-password").text).group(1)
+    r = a.post("/change-password", data={"csrf": token, "current": PASSWORD,
+                                         "new": "another good password", "repeat": "another good password"})
+    assert r.status_code == 303
+    assert a.get("/dashboard").status_code == 200 and b.get("/dashboard").status_code == 303
+
+
+def test_reset_db_keeps_the_must_change_flag(db_path):
+    run_manage(db_path, "create-user", "zara", "--role", "VIEWER", "--name", "Z", "--temporary")
+    db.reset_database(db_path)
+    assert q(db_path, "SELECT must_change_password FROM users WHERE username='zara'")[0][0] == 1

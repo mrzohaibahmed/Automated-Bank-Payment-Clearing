@@ -165,6 +165,8 @@ def reversal_handled(review_id: int, comment: str, user: User) -> str:
                          txn_id=item["txn_id"], col_no=item["col_no"], decision="NONE", reason=note,
                          raw_message=item["raw_payload"],
                          details={"review_id": review_id, "record_status": item["col_status"]})
+        if item["col_status"] == "REVERSED":
+            return f"Review item closed. {item['col_no']} is already REVERSED in the system."
         return (f"Review item closed. {item['col_no']} is still {item['col_status']}: use "
                 f"\"Record reversed in Oracle\" once the reversal is done in Oracle.")
     finally:

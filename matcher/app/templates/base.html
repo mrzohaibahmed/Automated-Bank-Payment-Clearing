@@ -10,7 +10,7 @@
 {% if is_dev %}<div class="devbar">DEVELOPMENT MODE (APP_ENV=dev): test tools are switched on. Never use this setting in production.</div>{% endif %}
 <header class="top">
   <span class="brand">Payment clearing</span>
-  {% if me %}
+  {% if me and not me.must_change_password %}
   <nav>
     <a href="/dashboard">Dashboard</a>
     <a href="/review">Review queue</a>
@@ -19,8 +19,11 @@
     <a href="/audit">Audit log</a>
     {% if is_dev %}<a href="/testbank" class="dev">Test bank (dev)</a>{% endif %}
   </nav>
+  {% endif %}
+  {% if me %}
   <div class="who">
     {{ me.full_name }} <span class="role role-{{ me.role|lower }}">{{ me.role }}</span>
+    <a href="/change-password">Change password</a>
     <form method="post" action="/logout" class="inline">
       <input type="hidden" name="csrf" value="{{ me.csrf_token }}">
       <button type="submit" class="link">Log out</button>

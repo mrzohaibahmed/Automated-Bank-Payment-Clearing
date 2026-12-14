@@ -15,6 +15,7 @@ log together with the raw bank message.
 
 ```
   Bank APIs (6 banks x CD/PLS)  ->  POST /webhooks/{bank}  (signed; polling later)
+  Bank statements (CSV, daily)   ->  /reconciliation upload or `manage reconcile`
                                       |
                      webhooks.py: known bank? signature? timestamp?
                      adapters.py: that bank's JSON -> BankTxn
@@ -119,8 +120,8 @@ than being cleared. Any of them can be changed once the business confirms.
 | 1 | Schema, seed data (52 rows, tricky cases T1–T12), seed self-check, `/health` | **Done** (SQLite) |
 | 2 | Matching engine and one-transaction clearing/review, with 72 pytest tests | **Done** |
 | 3 | `POST /webhooks/{bank}`: HMAC signature + 5-minute timestamp checks, one adapter per bank, fake bank simulator, end-to-end scenario (143 tests) | **Done** |
-| 4 | Polling for banks that can't push webhooks | Next |
-| 5 | Review API: list, inspect and resolve items (including reversals), with every action audited | |
-| 6 | Daily reconciliation report per bank account | |
+| 4 | Finance review page: login (VIEWER/APPROVER), dashboard, review queue (HIGH first), side-by-side item view, manual clear / reject / reversal handled, cleared list and audit search (197 tests) | **Done** |
+| 5 | Reversal split ("Mark reversal handled" vs "Record reversed in Oracle" with the Oracle reference); Test Bank page and Reset demo data (dev only); daily statement reconciliation (CSV import, differences as HIGH review items, statement total vs cleared total per account) | **Done**, in review |
+| 6 | Polling for banks that can't push webhooks | Waiting for real bank API docs |
 | 7 | Point `db.py` at the company's Oracle test system and rerun the tests | |
 | 8 | Hardening: webhook signatures, secrets, retries, monitoring | |

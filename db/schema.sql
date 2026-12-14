@@ -130,7 +130,7 @@ CREATE TABLE audit_log (
         ('RECEIVED','DUPLICATE','CLEARED','REVIEW','IGNORED','REJECTED',
          'REVERSED','MANUAL_CLEAR','MANUAL_REJECT','REVERSAL_HANDLED',
          'RECORD_REVERSED','DIFFERENCE_EXPLAINED','RECON_IMPORTED','RECON_DIFFERENCE',
-         'DEMO_RESET','LOGIN','LOGIN_FAILED','LOGOUT','SEED')),
+         'DEMO_RESET','LOGIN','LOGIN_FAILED','LOGOUT','PASSWORD_CHANGED','SEED')),
     bank         TEXT,
     txn_id       TEXT,
     col_no       TEXT,
@@ -163,6 +163,8 @@ CREATE TABLE users (
     password_hash  TEXT    NOT NULL CHECK (password_hash GLOB 'scrypt$*'),  -- never a plain password
     role           TEXT    NOT NULL CHECK (role IN ('VIEWER','APPROVER')),
     active         INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0,1)),
+    -- 1 = temporary password: the user must choose a new one before using any page
+    must_change_password INTEGER NOT NULL DEFAULT 0 CHECK (must_change_password IN (0,1)),
     created_at     TEXT    NOT NULL
 ) STRICT;
 

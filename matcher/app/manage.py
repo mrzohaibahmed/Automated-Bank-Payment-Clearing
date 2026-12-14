@@ -2,7 +2,10 @@
   python -m app.manage reset-db
   python -m app.manage check
   python -m app.manage make-env
-  python -m app.manage create-user USERNAME --role VIEWER|APPROVER --name "Full Name"
+  python -m app.manage create-user USERNAME --role VIEWER|APPROVER --name "Full Name" [--temporary]
+  python -m app.manage set-password USERNAME [--temporary]
+      --temporary: generate a temporary password (printed once); the user must
+      choose their own password at their next login
   python -m app.manage reconcile --date 2026-12-11 [--dir FOLDER] [--file F.csv ...]
       import that day's bank statements (default folder: statements/<date>) and
       print the per-account reconciliation
@@ -87,12 +90,16 @@ def create_user(argv: list[str]) -> int:
     p.add_argument("username", help="lowercase letters, digits, . _ - (max 40)")
     p.add_argument("--role", required=True, choices=auth.ROLES)
     p.add_argument("--name", required=True, help="full name shown on the page")
+    p.add_argument("--temporary", action="store_true",
+                   help="generate a temporary password; it must be changed at first login")
     a = p.parse_args(argv)
     username = a.username.strip().lower()
     if not re.fullmatch(r"[a-z][a-z0-9._-]{0,39}", username):
         print("Username must start with a letter and use only a-z 0-9 . _ - (max 40).", file=sys.stderr)
         return 2
-    if sys.stdin.isatty():
+    if a.temporary:
+        pw = auth.temporary_password()
+    elif sys.stdin.isatty():
         pw = getpass.getpass(f"Password for {username} (min {auth.MIN_PASSWORD_LENGTH} chars): ")
         if getpass.getpass("Repeat password: ") != pw:
             print("Passwords don't match.", file=sys.stderr)
@@ -108,15 +115,81 @@ def create_user(argv: list[str]) -> int:
     try:
         with db.transaction(conn):
             db.create_user(conn, username=username, full_name=a.name.strip(), password_hash=hashed,
-                           role=a.role, created_at=db.now_utc())
+                           role=a.role, created_at=db.now_utc(), must_change_password=a.temporary)
             db.add_audit(conn, actor="manage", action="SEED", decision="NONE",
-                         reason=f"User {username} created with role {a.role}")
+                         reason=f"User {username} created with role {a.role}"
+                                + (" (temporary password)" if a.temporary else ""))
     except sqlite3.IntegrityError:
         print(f"User {username} already exists.", file=sys.stderr)
         return 1
     finally:
         conn.close()
     print(f"Created {a.role} {username} ({a.name.strip()}).")
+    if a.temporary:
+        print(f"Temporary password: {pw}")
+        print("It is shown only now. The user must choose their own password at first login.")
+    return 0
+
+
+def _read_new_password(username: str) -> str | None:
+    """Typed twice (hidden) at a keyboard, or one line from stdin if piped. None = mismatch."""
+    import getpass
+
+    from . import auth
+    if sys.stdin.isatty():
+        pw = getpass.getpass(f"New password for {username} (min {auth.MIN_PASSWORD_LENGTH} chars): ")
+        if getpass.getpass("Repeat password: ") != pw:
+            return None
+        return pw
+    return sys.stdin.readline().rstrip("\r\n")
+
+
+def set_password(argv: list[str]) -> int:
+    """Change a user's password and log them out everywhere."""
+    import argparse
+
+    from . import auth
+
+    p = argparse.ArgumentParser(prog="python -m app.manage set-password")
+    p.add_argument("username")
+    p.add_argument("--temporary", action="store_true",
+                   help="generate a temporary password; it must be changed at next login")
+    a = p.parse_args(argv)
+    username = a.username.strip().lower()
+    conn = db.connect()
+    try:
+        if db.get_user(conn, username) is None:
+            print(f"No user {username}.", file=sys.stderr)
+            return 1
+    finally:
+        conn.close()
+    pw = auth.temporary_password() if a.temporary else _read_new_password(username)
+    if pw is None:
+        print("Passwords don't match. Nothing was changed.", file=sys.stderr)
+        return 2
+    try:
+        hashed = auth.hash_password(pw)
+    except ValueError as exc:
+        print(f"{exc}. Nothing was changed.", file=sys.stderr)
+        return 2
+    conn = db.connect()
+    try:
+        with db.transaction(conn):
+            if db.set_password_hash(conn, username, hashed, must_change_password=a.temporary) != 1:
+                print(f"No user {username}.", file=sys.stderr)
+                return 1
+            ended = db.delete_sessions_for_user(conn, username)
+            db.add_audit(conn, actor="manage", action="PASSWORD_CHANGED", decision="NONE",
+                         reason=f"Password changed for user {username}"
+                                + (" (temporary; must change at next login)" if a.temporary else "")
+                                + f"; {ended} session(s) ended")
+    finally:
+        conn.close()
+    if a.temporary:
+        print(f"Temporary password for {username}: {pw}")
+        print("It is shown only now. They must choose their own password at next login.")
+    else:
+        print(f"Password changed for {username}. They must log in again with the new password.")
     return 0
 
 
@@ -180,11 +253,13 @@ def reconcile(argv: list[str]) -> int:
 COMMANDS = {"reset-db": reset_db, "check": check, "make-env": make_env}
 USAGE = ("usage: python -m app.manage reset-db | check | make-env | "
          "create-user USERNAME --role VIEWER|APPROVER --name \"Full Name\" | "
-         "reconcile --date YYYY-MM-DD [--dir FOLDER] [--file F.csv]")
+         "set-password USERNAME | reconcile --date YYYY-MM-DD [--dir FOLDER] [--file F.csv]")
 
 if __name__ == "__main__":
     if len(sys.argv) >= 2 and sys.argv[1] == "create-user":
         sys.exit(create_user(sys.argv[2:]))
+    if len(sys.argv) >= 2 and sys.argv[1] == "set-password":
+        sys.exit(set_password(sys.argv[2:]))
     if len(sys.argv) >= 2 and sys.argv[1] == "reconcile":
         sys.exit(reconcile(sys.argv[2:]))
     if len(sys.argv) != 2 or sys.argv[1] not in COMMANDS:
