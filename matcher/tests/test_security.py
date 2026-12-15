@@ -36,7 +36,7 @@ def oracle_calls(monkeypatch):
 
     def fake_decide(txn):
         calls.append(txn)
-        return {"status": "no_match", "reason": "test", "bank": txn.bank, "txn_id": txn.txn_id}
+        return {"decision": "no_match", "reason": "test", "bank": txn.bank, "txn_id": txn.txn_id}
     monkeypatch.setattr(webhooks, "decide", fake_decide)
     return calls
 
@@ -79,7 +79,7 @@ def test_signature_covers_the_timestamp():
 # ---------------------------------------------------------------- endpoint
 def test_valid_call_is_accepted(client, bank_secrets, oracle_calls):
     r = post(client, "abl", VALID_ABL, bank_secrets["ABL"])
-    assert r.status_code == 200 and r.json()["status"] == "no_match"
+    assert r.status_code == 200 and r.json()["decision"] == "no_match"
     assert [t.txn_id for t in oracle_calls] == ["ABL-DS-55101"]
 
 

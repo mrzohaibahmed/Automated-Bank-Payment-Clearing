@@ -82,7 +82,7 @@ RETURNS = {
 def test_adapter_parses_its_banks_returned_cheque_format(bank):
     t = to_bank_txn(bank, RETURNS[bank].encode())
     assert (t.txn_type, t.account_type, t.amount, t.cheque_no) == \
-           ("CHEQUE_RETURNED", "PLS", Decimal("5.00"), "9")
+           ("RETURN", "PLS", Decimal("5.00"), "9")
 
 
 # ---------------------------------------------------------------- bad payloads

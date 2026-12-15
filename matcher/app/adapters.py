@@ -101,7 +101,7 @@ def parse_abl(d: dict, raw: str) -> BankTxn:
         account_type=_pick(_str(d, "accountType"), {"CD": "CD", "PLS": "PLS"}, "accountType"),
         amount=_amount_str(_str(d, "amount"), "amount"),
         currency=_str(d, "currency"),
-        txn_type=_pick(_str(d, "type"), {"CREDIT": "CREDIT", "CHQ_RETURN": "CHEQUE_RETURNED"}, "type"),
+        txn_type=_pick(_str(d, "type"), {"CREDIT": "CREDIT", "CHQ_RETURN": "RETURN"}, "type"),
         cheque_no=_str(d, "chequeNo", required=False),
         drawee_bank=_str(d, "draweeBank", required=False),
         value_date=_date(_str(d, "valueDate"), "%Y-%m-%d", "valueDate"),
@@ -125,7 +125,7 @@ def parse_mcb(d: dict, raw: str) -> BankTxn:
         amount=_amount_str(_str(d, "CreditAmount"), "CreditAmount"),
         currency=_str(d, "Currency"),
         txn_type=_pick(_str(d, "TxnCategory"), {"CLEARING": "CREDIT", "CASH_DEPOSIT": "CREDIT",
-                                                "RETURN": "CHEQUE_RETURNED"}, "TxnCategory"),
+                                                "RETURN": "RETURN"}, "TxnCategory"),
         cheque_no=_str(d, "InstrumentNo", required=False),
         drawee_bank=_str(d, "DraweeBank", required=False),
         value_date=_date(_str(d, "ValueDate"), "%d/%m/%Y", "ValueDate"),
@@ -148,7 +148,7 @@ def parse_ubl(d: dict, raw: str) -> BankTxn:
         amount=from_paisa(paisa),
         currency=_str(d, "transaction", "currency"),
         txn_type=_pick(_str(d, "transaction", "type"),
-                       {"CR": "CREDIT", "RET": "CHEQUE_RETURNED"}, "transaction.type"),
+                       {"CR": "CREDIT", "RET": "RETURN"}, "transaction.type"),
         cheque_no=_str(instrument, "number", required=False),
         drawee_bank=_str(instrument, "drawee", required=False),
         value_date=_date(_str(d, "transaction", "value_date"), "%Y%m%d", "transaction.value_date"),
@@ -160,7 +160,7 @@ def parse_ubl(d: dict, raw: str) -> BankTxn:
 def parse_hbl(d: dict, raw: str) -> BankTxn:
     code = _str(d, "TXN_CODE")
     dr_cr = _str(d, "DR_CR")
-    txn_type = _pick(code, {"CLG": "CREDIT", "CSH": "CREDIT", "RTN": "CHEQUE_RETURNED"}, "TXN_CODE")
+    txn_type = _pick(code, {"CLG": "CREDIT", "CSH": "CREDIT", "RTN": "RETURN"}, "TXN_CODE")
     if txn_type == "CREDIT" and dr_cr != "C":
         raise PayloadError(f"TXN_CODE {code} must be a credit (DR_CR 'C'), got {dr_cr!r}")
     amt = _str(d, "TXN_AMT").replace(",", "")
@@ -182,7 +182,7 @@ def parse_hbl(d: dict, raw: str) -> BankTxn:
 # ---------------------------------------------------------------- JS
 def parse_js(d: dict, raw: str) -> BankTxn:
     txn_type = _pick(_str(d, "event"),
-                     {"account.credited": "CREDIT", "cheque.returned": "CHEQUE_RETURNED"}, "event")
+                     {"account.credited": "CREDIT", "cheque.returned": "RETURN"}, "event")
     data = _get(d, "data")
     cheque = _get(data, "cheque", required=False) or {}
     return _build(
@@ -208,7 +208,7 @@ def parse_meezan(d: dict, raw: str) -> BankTxn:
         raise PayloadError("Field RtrInd must be true or false")
     ind = _str(d, "CdtDbtInd")
     if returned:
-        txn_type = "CHEQUE_RETURNED"
+        txn_type = "RETURN"
     elif ind == "CRDT":
         txn_type = "CREDIT"
     else:
@@ -240,7 +240,7 @@ def parse_bok(d: dict, raw: str) -> BankTxn:
         account_type=_pick(_str(d, "acc_type"), {"cd": "CD", "pls": "PLS"}, "acc_type"),
         amount=Decimal(amt),
         currency=_str(d, "ccy"),
-        txn_type=_pick(_str(d, "txn"), {"credit": "CREDIT", "return": "CHEQUE_RETURNED"}, "txn"),
+        txn_type=_pick(_str(d, "txn"), {"credit": "CREDIT", "return": "RETURN"}, "txn"),
         cheque_no=_str(d, "chq", required=False),
         drawee_bank=_str(d, "chq_bank", required=False),
         value_date=_date(_str(d, "val_date"), "%Y/%m/%d", "val_date"),

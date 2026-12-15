@@ -8,7 +8,7 @@ from .money import to_decimal
 
 BANKS = frozenset({"ABL", "MCB", "UBL", "HBL", "JS", "MEEZAN", "BOK"})
 ACCOUNT_TYPES = frozenset({"CD", "PLS"})
-TXN_TYPES = frozenset({"CREDIT", "CHEQUE_RETURNED"})
+TXN_TYPES = frozenset({"CREDIT", "RETURN"})
 
 REMITTED, CLEARED = "REMITTED", "CLEARED"
 
@@ -65,7 +65,6 @@ class Receipt:
     deposit_date: date                # DEPOSIT_DATE: the date rule's base (no maturity date exists)
     cheque_no: str | None             # ATTRIBUTE7
     remit_bank_acct_use_id: int       # the company bank account, as EBS keys it
-    bank_account_id: int
     status: str                       # REMITTED or CLEARED
     sfdc_id: str | None = None        # [SFDC:...] in COMMENTS; optional (on ~0.2% of receipts)
 

@@ -1,18 +1,22 @@
-"""Command line (all read-only on Oracle):
+"""Command line. Everything here only READS Oracle.
   python -m app.manage make-env
       create .env with a random secret per bank and empty Oracle settings
   python -m app.manage check-oracle
-      connect to Oracle EBS TEST, confirm it is the TEST database, show the count and
-      total of REMITTED receipts and the mode (shadow / write)
-  python -m app.manage clear-program
-      show the "Automatic Clearing for Receipts" program's short name and parameters,
-      to fill in EBS_CLEAR_PROGRAM and EBS_CLEAR_ARGS
+      connect, confirm the TEST database, REMITTED count/total per account, mode
+  python -m app.manage clear-api
+      ARP_CASHBOOK.clear's parameters from ALL_ARGUMENTS, and which overload would be used
+  python -m app.manage shadow-test
+      list every REMITTED receipt and what a bank credit exactly matching it would get
+      (would_clear / ambiguous / ...), using the same rules as the webhook. Changes nothing.
 """
 
 import sys
+from datetime import date
 
 from . import db
 from .config import ConfigError
+from .matching import match
+from .models import BankTxn, SourceDataError
 
 
 def make_env() -> int:
@@ -25,35 +29,36 @@ def make_env() -> int:
         print(f"{ENV_FILE} already exists; not overwritten. Delete it first to regenerate.",
               file=sys.stderr)
         return 1
-    lines = ["# Per-bank webhook secrets (HMAC-SHA256). Keep private; never commit.",
-             "# Each bank must be given its own secret through a secure channel."]
+    lines = ["# Per-bank webhook secrets (HMAC-SHA256). Keep private; never commit."]
     lines += [f"{secret_env_name(code)}={secrets.token_hex(32)}" for code in BANK_SLUGS.values()]
-    lines += ["", "# Oracle EBS TEST only - never production.",
+    lines += ["", "# Oracle EBS TEST only - never production. Read-only user:",
               "ORA_USER=", "ORA_PASSWORD=", "ORA_DSN=", "ORA_TEST_DB_NAME=",
               "EBS_SCHEMA=APPS", "EBS_ORG_ID=82",
-              "# Company accounts: BANK:ACCOUNT_NUMBER:REMIT_BANK_ACCT_USE_ID, comma separated",
-              "BANK_ACCOUNTS=",
-              "# true = submit Automatic Clearing for Receipts in EBS TEST; false = shadow mode",
-              "ALLOW_EBS_WRITE=false",
-              "EBS_CLEAR_APP=AR", "EBS_CLEAR_PROGRAM=", "EBS_CLEAR_ARGS=",
-              "EBS_USER_ID=", "EBS_RESP_ID=", "EBS_RESP_APPL_ID=", "EBS_CLEAR_WAIT_SECONDS=300"]
+              "# BANK:ACCOUNT_NUMBER:REMIT_BANK_ACCT_USE_ID, comma separated",
+              "BANK_ACCOUNTS=", "",
+              "# Write mode: ALLOW_EBS_WRITE=true AND the clearing credentials below",
+              "ALLOW_EBS_WRITE=false", "ORA_CLEAR_USER=", "ORA_CLEAR_PASSWORD=", "EBS_USER_ID=",
+              "EBS_RESP_ID=51258", "EBS_RESP_APPL_ID=222"]
     ENV_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
     print(f"Created {ENV_FILE} with a random secret for each of the {len(BANK_SLUGS)} banks.")
     return 0
 
 
 def _connect():
-    """(settings, connection), or None after printing why not. Never prints the password."""
+    """Settings after connecting, or None after printing why not. Never prints a password."""
     try:
         s = db.settings()
         print(f"Connecting to {s.dsn} as {s.user} (thin mode, no Oracle client)...")
-        pool_settings = db.start(s)
-        return pool_settings
+        return db.start(s)
     except ConfigError as exc:
         print(f"  REFUSED: {exc}", file=sys.stderr)
     except Exception as exc:  # noqa: BLE001  (oracledb errors: DPY-/ORA- codes)
         print(f"  Could not connect: {exc}", file=sys.stderr)
     return None
+
+
+GRANTS_HINT = ("  ORA-00942 usually means a SELECT grant (or synonym) is missing for "
+               "AR_CASH_RECEIPTS_ALL or AR_CASH_RECEIPT_HISTORY_ALL.")
 
 
 def check_oracle() -> int:
@@ -67,59 +72,105 @@ def check_oracle() -> int:
             print(f"  EBS tables via schema {s.ebs_schema}; org_id {s.org_id}; {db.CURRENCY} only")
             try:
                 n, total = db.remitted_summary(conn, s)
-                per_account = [(bank, acct, uid, *db.remitted_summary(conn, s, uid))
-                               for (bank, acct), uid in s.accounts.items()]
+                per = [(b, a, u, *db.remitted_summary(conn, s, u)) for (b, a), u in s.accounts.items()]
             except Exception as exc:  # noqa: BLE001
-                print(f"  Could not read the EBS receipt tables: {exc}", file=sys.stderr)
-                print("  ORA-00942 usually means a SELECT grant (or synonym) is missing for: "
-                      "AR_CASH_RECEIPTS_ALL, AR_CASH_RECEIPT_HISTORY_ALL, "
-                      "CE_BANK_ACCT_USES_ALL, CE_BANK_ACCOUNTS.", file=sys.stderr)
+                print(f"  Could not read the EBS receipt tables: {exc}\n{GRANTS_HINT}", file=sys.stderr)
                 return 1
         print(f"  REMITTED receipts: {n:,}   total {total:,.2f}")
-        print(f"  On the {len(per_account)} account(s) in BANK_ACCOUNTS:")
-        for bank, acct, uid, an, atotal in per_account:
-            print(f"    {bank:<7}{acct:<22}use id {uid:<8}{an:>7,}{atotal:>20,.2f}")
-        if s.allow_write:
-            p = s.clear
-            print(f"  Mode: WRITE. A unique match submits {p.app}.{p.program} with "
-                  f"{len(p.args)} argument(s), waits up to {p.wait_seconds}s.")
-        else:
-            print("  Mode: SHADOW. A unique match is answered would_clear; EBS is not changed.")
+        print(f"  On the {len(per)} account(s) in BANK_ACCOUNTS:")
+        for bank, acct, uid, an, at in per:
+            print(f"    {bank:<7}{acct:<22}use id {uid:<8}{an:>7,}{at:>20,.2f}")
+        print(f"  Mode: {s.mode}" + (f" (clearing as {s.clear.user}, ARP_CASHBOOK.clear checked)"
+                                     if s.clear else f" ({s.shadow_reason})"))
     finally:
         db.stop()
     return 0
 
 
-def clear_program() -> int:
+def clear_api() -> int:
+    """Show ARP_CASHBOOK.clear's real parameters (clearing user if set, else the read user)."""
     s = _connect()
     if s is None:
         return 1
     try:
-        with db.connection() as conn:
-            try:
-                programs = db.clear_program_info(conn, s)
-            except Exception as exc:  # noqa: BLE001
-                print(f"  Could not read the concurrent program tables: {exc}", file=sys.stderr)
-                print("  Needs SELECT on FND_CONCURRENT_PROGRAMS_VL, FND_APPLICATION and "
-                      "FND_DESCR_FLEX_COL_USAGE_VL.", file=sys.stderr)
-                return 1
+        with db.connection("clear" if s.clear else "read") as conn:
+            args = db.cashbook_clear_arguments(conn, s)
     finally:
         db.stop()
-    if not programs:
-        print(f"  No program named {db.PROGRAM_NAME!r}.")
+    print(f"\n  {s.ebs_schema}.ARP_CASHBOOK.CLEAR in ALL_ARGUMENTS "
+          f"(as {s.clear.user if s.clear else s.user}):")
+    for a in args:
+        mark = "known" if a["argument_name"] in db.KNOWN_IN else ("default" if a["defaulted"] == "Y" else "")
+        print(f"    overload {a['overload'] or '-':<3} {a['position']!s:>3}  {a['argument_name'] or '(return)':<28}"
+              f"{a['in_out']:<7}{a['data_type']:<12}{mark}")
+    try:
+        call = db.clear_call(args)
+        print(f"\n  Would call overload {call.overload or '-'} with {', '.join(call.in_args)}; "
+              f"outputs {', '.join(call.out_args) or '-'}")
+        return 0
+    except ConfigError as exc:
+        print(f"\n  {exc}", file=sys.stderr)
         return 1
-    for p in programs:
-        print(f"\n  {db.PROGRAM_NAME}: EBS_CLEAR_APP={p['application_short_name']} "
-              f"EBS_CLEAR_PROGRAM={p['concurrent_program_name']} (enabled {p['enabled_flag']})")
-        for i, a in enumerate(p["parameters"], start=1):
-            print(f"    argument{i:<3} {a['end_user_column_name']:<35} required {a['required_flag']}"
-                  f"  default {a['default_value'] or '-'}  enabled {a['enabled_flag']}")
-    print("\n  Write EBS_CLEAR_ARGS as argument1|argument2|... using the placeholders "
-          + ", ".join("{" + x + "}" for x in db.ARG_PLACEHOLDERS) + " (dates as YYYY/MM/DD 00:00:00).")
+
+
+def shadow_test() -> int:
+    """Every REMITTED receipt, and what a bank credit exactly like it would get."""
+    s = _connect()
+    if s is None:
+        return 1
+    by_use = {u: (b, a) for (b, a), u in s.accounts.items()}
+    counts: dict[str, int] = {}
+    try:
+        with db.connection() as conn:
+            try:
+                rows = db.remitted_receipts(conn, s)
+            except Exception as exc:  # noqa: BLE001
+                print(f"  Could not read the EBS receipt tables: {exc}\n{GRANTS_HINT}", file=sys.stderr)
+                return 1
+            print(f"\n  {len(rows)} REMITTED receipt(s) in org {s.org_id} ({db.CURRENCY}). For each: a bank "
+                  "credit on its account with its amount, cheque no and value date = its deposit date.\n")
+            print(f"  {'RECEIPT_ID':<12}{'RECEIPT_NO':<16}{'USE_ID':<8}{'BANK':<7}{'AMOUNT':>16}  "
+                  f"{'DEPOSIT':<11}{'CHEQUE':<12}{'SFDC':<6}DECISION")
+            for row in rows:
+                try:
+                    r = db.receipt_from_row(row)
+                except SourceDataError as exc:
+                    decision, why = "source_data_problem", str(exc)
+                    counts[decision] = counts.get(decision, 0) + 1
+                    print(f"  {db._text(row.get('cash_receipt_id')) or '-':<12}"
+                          f"{db._text(row.get('receipt_number')) or '-':<16}{'':<8}{'':<7}{'':>16}  "
+                          f"{'':<11}{'':<12}{'':<6}{decision}: {why}")
+                    continue
+                bank_acct = by_use.get(r.remit_bank_acct_use_id)
+                if bank_acct is None:
+                    decision, why = "not_configured", "use id not in BANK_ACCOUNTS"
+                else:
+                    txn = BankTxn(bank=bank_acct[0], txn_id=f"SHADOW-{r.cash_receipt_id}",
+                                  account_no=bank_acct[1], account_type=None, amount=r.amount,
+                                  txn_type="CREDIT", cheque_no=r.cheque_no, value_date=r.deposit_date)
+                    try:
+                        v = match(txn, db.receipts_for(conn, s, r.remit_bank_acct_use_id, r.amount),
+                                  r.remit_bank_acct_use_id)
+                        decision = "would_clear" if v.status == "match" else v.status
+                        why = "" if v.status == "match" else v.reason
+                        if v.status == "match" and v.receipt.cash_receipt_id != r.cash_receipt_id:
+                            decision, why = "WRONG_RECEIPT", f"matched {v.receipt.cash_receipt_id}"
+                    except SourceDataError as exc:
+                        decision, why = "source_data_problem", str(exc)
+                counts[decision] = counts.get(decision, 0) + 1
+                print(f"  {r.cash_receipt_id:<12}{r.receipt_number or '-':<16}{r.remit_bank_acct_use_id:<8}"
+                      f"{bank_acct[0] if bank_acct else '-':<7}{r.amount:>16,.2f}  "
+                      f"{r.deposit_date:%Y-%m-%d} {r.cheque_no or '-':<12}{'yes' if r.sfdc_id else '-':<6}"
+                      f"{decision}{': ' + why if why else ''}")
+    finally:
+        db.stop()
+    print("\n  Summary: " + ", ".join(f"{k} {v}" for k, v in sorted(counts.items())))
+    print(f"  Nothing was changed in EBS (read-only; {date.today():%Y-%m-%d}).")
     return 0
 
 
-COMMANDS = {"make-env": make_env, "check-oracle": check_oracle, "clear-program": clear_program}
+COMMANDS = {"make-env": make_env, "check-oracle": check_oracle, "clear-api": clear_api,
+            "shadow-test": shadow_test}
 
 if __name__ == "__main__":
     if len(sys.argv) != 2 or sys.argv[1] not in COMMANDS:

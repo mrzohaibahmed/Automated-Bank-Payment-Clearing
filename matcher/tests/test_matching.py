@@ -125,13 +125,13 @@ def test_other_statuses_are_ignored():
 def test_returned_cheque_is_reversal_needed_and_never_clears():
     rs = [receipt(1, "100.00", mode="CHEQUE", cheque_no="7", status="CLEARED"),
           receipt(2, "100.00", mode="CHEQUE", cheque_no="8")]
-    v = run(txn(ACCT, "100.00", "2026-12-09", txn_type="CHEQUE_RETURNED", cheque_no="7"), rs)
+    v = run(txn(ACCT, "100.00", "2026-12-09", txn_type="RETURN", cheque_no="7"), rs)
     assert v.status == "reversal_needed" and v.receipt is None
     assert [c.cash_receipt_id for c in v.candidates] == [1]
 
 
 def test_returned_cheque_with_no_receipt_is_still_reversal_needed():
-    v = run(txn(ACCT, "100.00", "2026-12-09", txn_type="CHEQUE_RETURNED", cheque_no="7"), [])
+    v = run(txn(ACCT, "100.00", "2026-12-09", txn_type="RETURN", cheque_no="7"), [])
     assert v.status == "reversal_needed" and "no receipt" in v.reason
 
 

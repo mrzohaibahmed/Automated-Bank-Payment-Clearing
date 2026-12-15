@@ -39,6 +39,24 @@
       "enabled": true
     },
     {
+      "key": "cleared_amount",
+      "value": "",
+      "type": "default",
+      "enabled": true
+    },
+    {
+      "key": "cleared_cheque_no",
+      "value": "",
+      "type": "default",
+      "enabled": true
+    },
+    {
+      "key": "cleared_value_date",
+      "value": "",
+      "type": "default",
+      "enabled": true
+    },
+    {
       "key": "BANK_SECRET_ABL",
       "value": "",
       "type": "secret",

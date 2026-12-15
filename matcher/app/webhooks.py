@@ -9,14 +9,16 @@ Order of checks (nothing is read from Oracle until all pass):
 Every rejection is logged to the console and never reaches matching.
 
 Then: find the account's REMIT_BANK_ACCT_USE_ID in BANK_ACCOUNTS, read the REMITTED and
-CLEARED receipts on it with exactly that amount from Oracle EBS TEST, apply the
-matching rules, and answer 200 with one of:
+CLEARED receipts on it with exactly that amount from Oracle EBS TEST (read-only), apply
+the matching rules, and answer 200 with a "decision":
   would_clear      exactly one REMITTED receipt matches (shadow mode: nothing changed)
-  cleared          write mode: the clearing program ran and the receipt is now CLEARED
-  clear_failed     write mode: the program could not run or the receipt is not CLEARED
+  cleared          write mode: cleared with ARP_CASHBOOK.clear, re-read as CLEARED, committed
+  clear_failed     write mode: clearing failed and was rolled back (EBS unchanged)
   duplicate        the matching receipt is already CLEARED
-  reversal_needed  a returned cheque: never reversed here; candidates listed for finance
-  no_match / ambiguous / source_data_problem: nothing changed
+  no_match / ambiguous   0 / 2+ receipts (candidate_ids listed); nothing changed
+  reversal_needed  a returned cheque: never reversed here
+  source_data_problem    a receipt couldn't be read safely; nothing decided
+with cash_receipt_id, receipt_number and status_before / status_after.
 Oracle unreachable -> 503, so the bank retries later.
 Nothing is stored anywhere: every request and decision is logged to the console only.
 """
@@ -49,39 +51,48 @@ def _reject(status: int, bank: str, code: str, detail: str, body: bytes,
                         content={"status": "rejected", "code": code, "detail": detail})
 
 
+def _answer(txn: BankTxn, s: db.OraSettings, use_id: int | None) -> dict[str, Any]:
+    return {"decision": None, "cash_receipt_id": None, "receipt_number": None,
+            "status_before": None, "status_after": None, "candidate_ids": [], "reason": "",
+            "bank": txn.bank, "txn_id": txn.txn_id, "txn_type": txn.txn_type,
+            "amount": str(txn.amount), "account_no": txn.account_no,
+            "value_date": txn.value_date.isoformat() if txn.value_date else None,
+            "remit_bank_acct_use_id": use_id, "mode": s.mode}
+
+
 def decide(txn: BankTxn) -> dict[str, Any]:
-    """Match one bank transaction against EBS and, in write mode, clear it."""
+    """Match one bank transaction against EBS (read-only) and, in write mode, clear it."""
     s = db.current_settings()
-    out: dict[str, Any] = {"bank": txn.bank, "txn_id": txn.txn_id, "txn_type": txn.txn_type,
-                           "amount": str(txn.amount), "account_no": txn.account_no,
-                           "value_date": txn.value_date.isoformat() if txn.value_date else None,
-                           "mode": "WRITE" if s.allow_write else "SHADOW"}
     use_id = s.use_id(txn.bank, txn.account_no)
-    out["remit_bank_acct_use_id"] = use_id
+    out = _answer(txn, s, use_id)
     with db.connection() as conn:
         try:
             receipts = [] if use_id is None else db.receipts_for(conn, s, use_id, txn.amount)
         except SourceDataError as exc:
-            return {**out, "status": "source_data_problem",
+            return {**out, "decision": "source_data_problem",
                     "reason": f"EBS receipts could not be read safely, so nothing was decided: {exc}"}
-        v = match(txn, receipts, use_id)
-        out.update(status=v.status, reason=v.reason,
-                   candidates=[r.brief() for r in v.candidates],
-                   trace=[{"step": name, "remaining": list(ids)} for name, ids in v.trace])
-        if v.status != "match":
-            return out
-        out["receipt"] = v.receipt.brief()
-        if not s.allow_write:
-            out.update(status="would_clear", reason=v.reason + ". Shadow mode: EBS not changed.")
-            return out
-        try:
-            out["ebs"] = db.clear_receipt(conn, s, v.receipt, txn)
-            out["status"] = "cleared"
-        except db.ClearError as exc:
-            out.update(status="clear_failed", reason=str(exc), ebs=exc.details)
-        except oracledb.Error as exc:
-            out.update(status="clear_failed", reason=f"Oracle error while clearing: {exc}",
-                       ebs={"cash_receipt_id": v.receipt.cash_receipt_id})
+    v = match(txn, receipts, use_id)
+    out.update(decision=v.status, reason=v.reason,
+               candidate_ids=[r.cash_receipt_id for r in v.candidates],
+               trace=[{"step": name, "remaining": list(ids)} for name, ids in v.trace])
+    one = v.receipt or (v.candidates[0] if len(v.candidates) == 1 else None)
+    if one is not None:
+        out.update(cash_receipt_id=one.cash_receipt_id, receipt_number=one.receipt_number,
+                   status_before=one.status, status_after=one.status)
+    if v.status != "match":
+        return out
+    if s.clear is None:
+        out.update(decision="would_clear",
+                   reason=f"{v.reason}. Shadow mode ({s.shadow_reason}): EBS not changed.")
+        return out
+    try:
+        r = db.clear_in_ebs(v.receipt.cash_receipt_id, txn.value_date, v.receipt.amount)
+        out.update(decision="cleared", status_before=r["status_before"],
+                   status_after=r["status_after"], receipt_number=r["receipt_number"],
+                   ebs={k: v_ for k, v_ in r.items() if k.startswith("p_")})
+    except db.ClearError as exc:
+        out.update(decision="clear_failed", reason=str(exc),
+                   status_before=exc.details["status_before"], status_after=exc.details["status_after"])
     return out
 
 
@@ -105,8 +116,9 @@ def _handle(bank: str, body: bytes, timestamp: str | None, signature: str | None
         return JSONResponse(status_code=503, content={
             "status": "unavailable", "bank": txn.bank, "txn_id": txn.txn_id,
             "detail": "Oracle EBS TEST could not be read; nothing was decided. Retry later."})
-    log.info("DECISION %s %s -> %s: %s%s", txn.bank, txn.txn_id, result["status"], result["reason"],
-             f" | ebs={result['ebs']}" if "ebs" in result else "")
+    log.info("DECISION %s %s -> %s receipt=%s (%s -> %s) candidates=%s: %s", txn.bank, txn.txn_id,
+             result.get("decision"), result.get("cash_receipt_id"), result.get("status_before"),
+             result.get("status_after"), result.get("candidate_ids"), result.get("reason"))
     return JSONResponse(status_code=200, content=result)
 
 

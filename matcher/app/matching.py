@@ -79,7 +79,7 @@ def match(txn: BankTxn, receipts: Iterable[Receipt], use_id: int | None,
                  lambda r: r.remit_bank_acct_use_id == use_id, trace)
     rs = _filter("exact amount", rs, lambda r: r.amount == txn.amount, trace)
 
-    if txn.txn_type == "CHEQUE_RETURNED":
+    if txn.txn_type == "RETURN":
         rs = _cheque_rule(txn, rs, trace)
         found = ("; it may belong to " + ", ".join(f"{r.cash_receipt_id} ({r.receipt_number}, "
                                                    f"{r.status})" for r in rs)) if rs else \

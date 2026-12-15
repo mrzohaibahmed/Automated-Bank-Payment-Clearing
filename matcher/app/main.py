@@ -40,6 +40,6 @@ def health() -> JSONResponse:
         with db.connection() as conn:
             names = db.check_test_database(conn, s)
         return JSONResponse({"status": "ok", "database": names[0], "container": names[1],
-                             "org_id": s.org_id, "mode": "WRITE" if s.allow_write else "SHADOW"})
+                             "org_id": s.org_id, "mode": s.mode})
     except Exception as exc:  # report, don't crash
         return JSONResponse(status_code=503, content={"status": "degraded", "error": str(exc)})
