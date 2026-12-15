@@ -6,6 +6,7 @@ on the TEST server ORA_TEST_SERVER_HOST.
 Logs go to the console and to a daily file LOG_DIR/matcher.log (default: logs/ in
 the project folder, kept LOG_KEEP_DAYS days, default 90).
 No API documentation pages (/docs, /redoc, /openapi.json) are served.
+GET /demo (a demo page, see demo.py) exists only when DEMO_ENABLED=true; otherwise it is 404.
 """
 
 import logging
@@ -17,7 +18,7 @@ from pathlib import Path
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 
-from . import db
+from . import db, demo
 from .config import REPO_ROOT
 from .webhooks import router as webhook_router
 
@@ -49,6 +50,9 @@ async def lifespan(_app: FastAPI):
     except Exception as exc:
         log.critical("REFUSING TO START: %s", exc)
         raise
+    if demo.enabled():
+        log.warning("DEMO PAGE ENABLED at /demo (this computer only): it signs requests with the "
+                    "bank secrets. Never enable DEMO_ENABLED on a production server.")
     yield
     db.stop()
 
@@ -56,6 +60,7 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(title="Payment Clearing Matcher", version="0.6.0", lifespan=lifespan,
               docs_url=None, redoc_url=None, openapi_url=None)
 app.include_router(webhook_router)
+app.include_router(demo.router)
 
 
 @app.get("/health")

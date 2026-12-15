@@ -404,6 +404,80 @@ def remitted_summary(conn, s: OraSettings, use_id: int | None = None) -> tuple[i
     return int(n), Decimal(total or 0).quantize(Decimal("0.01"))
 
 
+# ================================================================ demo page reads (read-only)
+def latest_cleared_receipt(conn, s: OraSettings, use_ids: list[int]) -> dict[str, Any] | None:
+    """The newest CLEARED receipt on one of these use ids (cheque receipts first), or None."""
+    if not use_ids:
+        return None
+    names = {f"u{i}": int(u) for i, u in enumerate(use_ids)}
+    sql = receipt_sql(s, "h.status = :cleared AND cr.remit_bank_acct_use_id IN ("
+                         + ", ".join(f":{n}" for n in names) + ") "
+                         "ORDER BY CASE WHEN cr.attribute7 IS NULL THEN 1 ELSE 0 END, "
+                         "cr.cash_receipt_id DESC FETCH FIRST 1 ROWS ONLY")
+    with conn.cursor() as cur:
+        cur.execute(sql, {"org_id": s.org_id, "ccy": CURRENCY, "cleared": CLEARED, **names})
+        rows = _rows(cur)
+    return rows[0] if rows else None
+
+
+def remitted_customers(conn, s: OraSettings, limit: int) -> dict[int, str]:
+    """cash_receipt_id -> customer, for the same receipts remitted_receipts() lists.
+
+    The party name (HZ_CUST_ACCOUNTS / HZ_PARTIES) if ORA_USER may read those tables,
+    else "customer <PAY_FROM_CUSTOMER>", else nothing.
+    """
+    e = s.ebs_schema
+    base = (f"FROM {e}.ar_cash_receipts_all cr "
+            f"JOIN {e}.ar_cash_receipt_history_all h ON h.cash_receipt_id = cr.cash_receipt_id "
+            " AND h.current_record_flag = 'Y' {joins} "
+            "WHERE cr.org_id = :org_id AND cr.currency_code = :ccy AND h.status = :remitted "
+            "ORDER BY cr.deposit_date, cr.cash_receipt_id FETCH FIRST :n ROWS ONLY")
+    binds = {"org_id": s.org_id, "ccy": CURRENCY, "remitted": REMITTED, "n": limit}
+    named = ("SELECT cr.cash_receipt_id, p.party_name AS customer, cr.pay_from_customer "
+             + base.format(joins=f"LEFT JOIN {e}.hz_cust_accounts ca "
+                                 "ON ca.cust_account_id = cr.pay_from_customer "
+                                 f"LEFT JOIN {e}.hz_parties p ON p.party_id = ca.party_id"))
+    plain = "SELECT cr.cash_receipt_id, NULL AS customer, cr.pay_from_customer " + base.format(joins="")
+    for sql in (named, plain):
+        try:
+            with conn.cursor() as cur:
+                cur.execute(sql, binds)
+                rows = _rows(cur)
+        except oracledb.DatabaseError as exc:
+            log.info("Customer names not readable (%s)", str(exc).splitlines()[0])
+            continue
+        return {int(r["cash_receipt_id"]): (_text(r["customer"]) or
+                                            (f"customer {_text(r['pay_from_customer'])}"
+                                             if r["pay_from_customer"] is not None else ""))
+                for r in rows}
+    return {}
+
+
+def receipt_history(conn, s: OraSettings, rid: int) -> list[dict[str, Any]]:
+    """Every AR_CASH_RECEIPT_HISTORY_ALL row of one receipt in the org, oldest first."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT cash_receipt_history_id, status, current_record_flag, trx_date, gl_date, "
+                    f"amount FROM {s.ebs_schema}.ar_cash_receipt_history_all "
+                    "WHERE cash_receipt_id = :rid AND org_id = :org_id "
+                    "ORDER BY cash_receipt_history_id", {"rid": rid, "org_id": s.org_id})
+        return _rows(cur)
+
+
+def receipt_distributions(conn, s: OraSettings, rid: int) -> list[dict[str, Any]]:
+    """The AR_DISTRIBUTIONS_ALL lines (source_table CRH) of all of one receipt's history rows."""
+    e = s.ebs_schema
+    with conn.cursor() as cur:
+        cur.execute("SELECT d.line_id, d.source_id AS cash_receipt_history_id, d.source_type, "
+                    "d.amount_dr, d.amount_cr, d.code_combination_id "
+                    f"FROM {e}.ar_distributions_all d "
+                    f"JOIN {e}.ar_cash_receipt_history_all h "
+                    " ON h.cash_receipt_history_id = d.source_id "
+                    "WHERE d.source_table = 'CRH' AND h.cash_receipt_id = :rid "
+                    "AND d.org_id = :org_id ORDER BY d.source_id, d.line_id",
+                    {"rid": rid, "org_id": s.org_id})
+        return _rows(cur)
+
+
 # ================================================================ ARP_CASHBOOK.clear
 # Values for the procedure's parameters, by name. Every IN parameter of the overload used
 # must be listed here (or have a default); otherwise write mode refuses to start.

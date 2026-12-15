@@ -47,7 +47,9 @@ def make_env() -> int:
               "# Set to the dedicated integration user (e.g. KCCL_BANK_MATCHER, resp 51258) "
               "created by the Oracle team.",
               "# Never a named person's login (1111 is refused).", "EBS_USER_ID=",
-              "EBS_RESP_ID=51258", "EBS_RESP_APPL_ID=222"]
+              "EBS_RESP_ID=51258", "EBS_RESP_APPL_ID=222", "",
+              "# Demo page at /demo (this computer only). Never true on a production server.",
+              "DEMO_ENABLED=false"]
     ENV_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
     print(f"Created {ENV_FILE} with a random secret for each of the {len(BANK_SLUGS)} banks.")
     return 0

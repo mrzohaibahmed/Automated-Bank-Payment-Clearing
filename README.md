@@ -53,6 +53,20 @@ For one receipt, on the clearing connection:
 
 The procedure's parameters are read from `ALL_ARGUMENTS` at startup. If any parameter isn't understood, write mode refuses to start.
 
+## Demo page (`/demo`)
+
+Only when `DEMO_ENABLED=true` in `.env`; otherwise every `/demo` path answers 404. It answers only requests from this computer (loopback client and `Host`), because it signs with the bank secrets. Never enable it on a production server.
+
+- **Header:** mode (SHADOW / WRITE), the TEST database and server it is connected to.
+- **Flow:** Bank → Matcher → Oracle EBS → GL → Salesforce, lit up step by step for each request. Salesforce is shown for context only; the matcher does not update it.
+- **REMITTED receipts** (org 82, oldest 500, with totals for all): account numbers show only the last 4 digits. Click a row to prefill the form and show its Oracle detail.
+- **Bank sends payment:** bank, account, amount, cheque, value date and a scenario: clean match, wrong amount (+1.00), duplicate (repeats the newest CLEARED receipt on a configured account), bad signature, returned cheque, unknown account. The server builds that bank's payload and signs it; the browser then POSTs it to the real `/webhooks/{bank}`.
+- **Decision:** every check (signature, account, exact amount, cheque, date window, status) as pass / fail / skipped / not reached, the receipts read, the decision and status before/after.
+- **Oracle detail** (read-only): `AR_CASH_RECEIPT_HISTORY_ALL` rows and `AR_DISTRIBUTIONS_ALL` lines of the receipt, next to reference receipt 11462846. Customer names need SELECT on `HZ_CUST_ACCOUNTS`/`HZ_PARTIES` (otherwise the customer id is shown); distribution lines need SELECT on `AR_DISTRIBUTIONS_ALL`.
+- **Session log:** requests sent from the page and their outcomes, in the server's memory only (lost on restart).
+
+The page itself only reads Oracle (read connection, SELECT only). A receipt is cleared only by the webhook under its usual rules: shadow mode unless `ALLOW_EBS_WRITE=true`.
+
 ## Set up (once)
 
 ```

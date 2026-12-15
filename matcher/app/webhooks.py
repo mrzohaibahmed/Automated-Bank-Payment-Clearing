@@ -25,6 +25,7 @@ The caller gets only PUBLIC_FIELDS; the matching trace stays in the log.
 """
 
 import logging
+from collections.abc import Callable
 from typing import Any
 
 import oracledb
@@ -48,12 +49,33 @@ PUBLIC_FIELDS = ("decision", "cash_receipt_id", "receipt_number", "status_before
                  "candidate_ids", "reason", "txn_id")
 
 
-def _reject(status: int, bank: str, code: str, detail: str, body: bytes,
-            client: str | None) -> JSONResponse:
+# In-process observers of each answered request (the demo page's session log). Called with
+# (bank, body, http status, the answer the bank got, the full internal result or None).
+# They never change the answer; an observer that fails is logged and ignored.
+Listener = Callable[[str, bytes, int, dict[str, Any], dict[str, Any] | None], None]
+listeners: list[Listener] = []
+
+
+def _notify(bank: str, body: bytes, status: int, answer: dict[str, Any],
+            full: dict[str, Any] | None) -> None:
+    for fn in list(listeners):
+        try:
+            fn(bank, body, status, answer, full)
+        except Exception:  # noqa: BLE001
+            log.exception("A decision listener failed (the answer is not affected)")
+
+
+def _rejected(status: int, bank: str, code: str, detail: str, body: bytes,
+              client: str | None) -> tuple[int, dict[str, Any]]:
     log.warning("REJECTED bank=%s code=%s client=%s: %s | body=%r", bank[:20], code, client, detail,
                 body[:_MAX_LOGGED_BODY].decode("utf-8", "replace"))
-    return JSONResponse(status_code=status,
-                        content={"status": "rejected", "code": code, "detail": detail})
+    return status, {"status": "rejected", "code": code, "detail": detail}
+
+
+def _reject(status: int, bank: str, code: str, detail: str, body: bytes,
+            client: str | None) -> JSONResponse:
+    status, content = _rejected(status, bank, code, detail, body, client)
+    return JSONResponse(status_code=status, content=content)
 
 
 def _answer(txn: BankTxn, s: db.OraSettings, use_id: int | None) -> dict[str, Any]:
@@ -76,6 +98,7 @@ def decide(txn: BankTxn) -> dict[str, Any]:
         except SourceDataError as exc:
             return {**out, "decision": "source_data_problem",
                     "reason": f"EBS receipts could not be read safely, so nothing was decided: {exc}"}
+    out["receipts_read"] = [r.brief() for r in receipts]      # internal: never sent to the bank
     v = match(txn, receipts, use_id)
     out.update(decision=v.status, reason=v.reason,
                candidate_ids=[r.cash_receipt_id for r in v.candidates],
@@ -103,14 +126,22 @@ def decide(txn: BankTxn) -> dict[str, Any]:
 
 def _handle(bank: str, body: bytes, timestamp: str | None, signature: str | None,
             client: str | None) -> JSONResponse:
+    status, answer, full = _process(bank, body, timestamp, signature, client)
+    _notify(bank, body, status, answer, full)
+    return JSONResponse(status_code=status, content=answer)
+
+
+def _process(bank: str, body: bytes, timestamp: str | None, signature: str | None,
+             client: str | None) -> tuple[int, dict[str, Any], dict[str, Any] | None]:
+    """(HTTP status, the answer for the bank, the full internal result if one was decided)."""
     try:
         verify(bank_secret(bank), timestamp, signature, body)
     except AuthError as exc:
-        return _reject(401, bank, exc.code, exc.detail, body, client)
+        return (*_rejected(401, bank, exc.code, exc.detail, body, client), None)
     try:
         txn = adapters.to_bank_txn(bank, body)
     except adapters.PayloadError as exc:
-        return _reject(400, bank, "BAD_PAYLOAD", str(exc), body, client)
+        return (*_rejected(400, bank, "BAD_PAYLOAD", str(exc), body, client), None)
 
     log.info("RECEIVED %s %s %s %s to %s value_date=%s cheque=%s client=%s", txn.bank, txn.txn_id,
              txn.txn_type, txn.amount, txn.account_no, txn.value_date, txn.cheque_no, client)
@@ -118,9 +149,9 @@ def _handle(bank: str, body: bytes, timestamp: str | None, signature: str | None
         result = decide(txn)
     except (oracledb.Error, ConfigError) as exc:
         log.error("ORACLE UNAVAILABLE %s %s: %s", txn.bank, txn.txn_id, exc)
-        return JSONResponse(status_code=503, content={
-            "status": "unavailable", "bank": txn.bank, "txn_id": txn.txn_id,
-            "detail": "Oracle EBS TEST could not be read; nothing was decided. Retry later."})
+        return 503, {"status": "unavailable", "bank": txn.bank, "txn_id": txn.txn_id,
+                     "detail": "Oracle EBS TEST could not be read; nothing was decided. "
+                               "Retry later."}, None
     log.info("DECISION %s %s -> %s receipt=%s (%s -> %s) candidates=%s: %s", txn.bank, txn.txn_id,
              result.get("decision"), result.get("cash_receipt_id"), result.get("status_before"),
              result.get("status_after"), result.get("candidate_ids"), result.get("reason"))
@@ -128,7 +159,7 @@ def _handle(bank: str, body: bytes, timestamp: str | None, signature: str | None
         log.info("TRACE %s %s use_id=%s mode=%s ebs=%s: %s", txn.bank, txn.txn_id,
                  result.get("remit_bank_acct_use_id"), result.get("mode"), result.get("ebs"),
                  " | ".join(f"{t['step']}: {t['remaining']}" for t in result["trace"]))
-    return JSONResponse(status_code=200, content={k: result.get(k) for k in PUBLIC_FIELDS})
+    return 200, {k: result.get(k) for k in PUBLIC_FIELDS}, result
 
 
 @router.post("/webhooks/{bank_slug}")
