@@ -20,7 +20,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
-from . import adapters, db
+from . import adapters, store
 from .clearing import process_with_retry
 from .config import BANK_SLUGS, MAX_BODY_BYTES, bank_secret
 from .security import AuthError, verify
@@ -35,6 +35,7 @@ def _log_rejection(bank: str, code: str, detail: str, body: bytes, client: str |
     """Record a rejected call. Never raises: a logging failure must not change the answer."""
     log.warning("Rejected webhook bank=%s code=%s client=%s: %s", bank, code, client, detail)
     try:
+        db = store.current()
         conn = db.connect()
         try:
             with db.transaction(conn):
@@ -73,6 +74,8 @@ def _handle(bank: str, body: bytes, timestamp: str | None, signature: str | None
     result = process_with_retry(txn)
     content: dict[str, Any] = {
         "status": "duplicate" if result.outcome == "DUPLICATE" else "processed",
+        # True on the Oracle backend: nothing is cleared, WOULD_CLEAR is only recorded
+        "shadow_mode": store.current().shadow_mode(),
         "bank": txn.bank,
         "txn_id": txn.txn_id,
         "decision": result.outcome,
@@ -81,6 +84,9 @@ def _handle(bank: str, body: bytes, timestamp: str | None, signature: str | None
         "col_no": result.col_no,
         "priority": result.priority,
     }
+    if result.ebs:
+        # Oracle write mode: the EBS receipt and its status re-read before and after clearing
+        content["ebs"] = result.ebs
     return JSONResponse(status_code=200, content=content)
 
 

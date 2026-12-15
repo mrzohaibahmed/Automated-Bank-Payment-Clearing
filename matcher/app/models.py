@@ -11,6 +11,28 @@ ACCOUNT_TYPES = frozenset({"CD", "PLS"})
 TXN_TYPES = frozenset({"CREDIT", "CHEQUE_RETURNED"})
 
 
+class SourceDataError(Exception):
+    """A collection record from the source system can't be read safely.
+
+    The matcher then sends the bank txn to review instead of deciding on
+    partial data (a skipped record could make another one look unique).
+    """
+
+
+class ClearFailed(Exception):
+    """Clearing in the source system (EBS) failed. Its changes were undone; the bank txn
+    goes to review instead."""
+
+
+@dataclass(frozen=True)
+class ClearOutcome:
+    """What a backend's clear_collection did: rows changed (1, or 0 if the record was no
+    longer REMITTED) and details for the response (e.g. EBS status before/after)."""
+
+    changed: int
+    ebs: dict = field(default_factory=dict)
+
+
 @dataclass(frozen=True)
 class BankTxn:
     """One normalised bank transaction (credit or returned cheque)."""

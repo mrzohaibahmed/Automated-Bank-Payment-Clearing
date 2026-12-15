@@ -51,6 +51,49 @@ def is_dev() -> bool:
     return os.environ.get("APP_ENV", "").strip().lower() == "dev"
 
 
+class ConfigError(ValueError):
+    """A setting in .env is missing or not valid."""
+
+
+BACKENDS = ("sqlite", "oracle")
+
+
+def db_backend() -> str:
+    """DB_BACKEND: 'sqlite' (default, the demo database) or 'oracle' (EBS TEST, shadow mode)."""
+    value = os.environ.get("DB_BACKEND", "").strip().lower() or "sqlite"
+    if value not in BACKENDS:
+        raise ConfigError(f"DB_BACKEND must be sqlite or oracle, not {value!r}")
+    return value
+
+
+def company_accounts() -> dict[tuple[str, str], str]:
+    """The company's collection accounts: (bank, account number) -> CD/PLS.
+
+    COMPANY_ACCOUNTS in .env replaces the prototype list (needed for real EBS
+    data), written as BANK:ACCOUNT:TYPE pairs separated by commas, e.g.
+    COMPANY_ACCOUNTS=ABL:0123456789:CD,ABL:0123456790:PLS
+    """
+    raw = os.environ.get("COMPANY_ACCOUNTS", "").strip()
+    if not raw:
+        return dict(ACCOUNTS)
+    out: dict[tuple[str, str], str] = {}
+    for item in raw.split(","):
+        parts = [p.strip() for p in item.strip().split(":")]
+        if len(parts) != 3:
+            raise ConfigError(f"COMPANY_ACCOUNTS: {item.strip()!r} is not BANK:ACCOUNT:TYPE")
+        bank, acct, typ = parts[0].upper(), parts[1], parts[2].upper()
+        if bank not in BANK_SLUGS.values():
+            raise ConfigError(f"COMPANY_ACCOUNTS: unknown bank {bank!r}")
+        if typ not in ("CD", "PLS"):
+            raise ConfigError(f"COMPANY_ACCOUNTS: type must be CD or PLS, not {typ!r}")
+        if not acct.isdigit():
+            raise ConfigError(f"COMPANY_ACCOUNTS: account {acct!r} must be digits only")
+        if (bank, acct) in out:
+            raise ConfigError(f"COMPANY_ACCOUNTS: {bank} {acct} is listed twice")
+        out[(bank, acct)] = typ
+    return out
+
+
 def secret_env_name(bank: str) -> str:
     return f"BANK_SECRET_{bank}"
 

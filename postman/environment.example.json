@@ -1,0 +1,49 @@
+{
+  "id": "0d3b7f9e-2c1a-4e8b-9f6d-5a4c3b2a1f00",
+  "name": "Payment Clearing - local",
+  "values": [
+    {
+      "key": "base_url",
+      "value": "http://127.0.0.1:8000",
+      "type": "default",
+      "enabled": true
+    },
+    {
+      "key": "BANK_SECRET_ABL",
+      "value": "",
+      "type": "secret",
+      "enabled": true
+    },
+    {
+      "key": "BANK_SECRET_UBL",
+      "value": "",
+      "type": "secret",
+      "enabled": true
+    },
+    {
+      "key": "BANK_SECRET_HBL",
+      "value": "",
+      "type": "secret",
+      "enabled": true
+    },
+    {
+      "key": "BANK_SECRET_JS",
+      "value": "",
+      "type": "secret",
+      "enabled": true
+    },
+    {
+      "key": "BANK_SECRET_MEEZAN",
+      "value": "",
+      "type": "secret",
+      "enabled": true
+    },
+    {
+      "key": "BANK_SECRET_BOK",
+      "value": "",
+      "type": "secret",
+      "enabled": true
+    }
+  ],
+  "_postman_variable_scope": "environment"
+}

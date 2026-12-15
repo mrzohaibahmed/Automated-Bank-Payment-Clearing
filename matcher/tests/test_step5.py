@@ -73,6 +73,16 @@ def q(db_path, sql, **params):
         conn.close()
 
 
+def using(db_path, fn, *args):
+    """Call a db function on a connection that is closed afterwards (a leaked connection
+    can hold a read lock and make a later write fail with 'database is locked')."""
+    conn = db.connect(db_path)
+    try:
+        return fn(conn, *args)
+    finally:
+        conn.close()
+
+
 def col(db_path, col_no):
     return dict(q(db_path, "SELECT * FROM collections WHERE col_no = :c", c=col_no)[0])
 
@@ -393,7 +403,7 @@ def test_statement_credit_never_received_by_webhook(env, db_path):
     res = run(db_path, statement(OK_LINE, ("ABL-STMT-1", "CREDIT", f"{amount:.2f}", None)))
     assert res.differences == {"RECON_MISSING_WEBHOOK": 1, "RECON_NOT_IN_STATEMENT": 0,
                                "RECON_AMOUNT_MISMATCH": 0, "RECON_DETAIL_MISMATCH": 0}
-    t = db.get_bank_txn(db.connect(db_path), "ABL", "ABL-STMT-1")
+    t = using(db_path, db.get_bank_txn, "ABL", "ABL-STMT-1")
     assert t["source"] == "STATEMENT" and t["match_status"] == "REVIEW" and t["account_type"] == "CD"
     rid = recon_item(db_path, "ABL-STMT-1", "RECON_MISSING_WEBHOOK")
     assert q(db_path, "SELECT priority FROM review_queue WHERE review_id = :r", r=rid)[0][0] == "HIGH"
@@ -429,7 +439,7 @@ def test_webhook_credit_missing_from_statement_then_reversed_in_oracle(env, db_p
     res = run(db_path, statement(("ABL-CHG", "OTHER_DEBIT", "250.00", None)))
     assert res.differences["RECON_NOT_IN_STATEMENT"] == 1
     rid = recon_item(db_path, "ABL-OK", "RECON_NOT_IN_STATEMENT")
-    item = db.get_review(db.connect(db_path), rid)
+    item = using(db_path, db.get_review, rid)
     assert item["priority"] == "HIGH" and item["col_no"] == "COL-10001"
     row = summary_row(db_path)
     assert row["statement_total"] == 0 and row["cleared_total"] == Decimal("750000.00") and not row["equal"]
@@ -449,7 +459,7 @@ def test_amount_mismatch(env, db_path):
     res = run(db_path, statement(("ABL-OK", "CREDIT", "750100.00", "10045871")))
     assert res.differences["RECON_AMOUNT_MISMATCH"] == 1 and res.matched == 0
     rid = recon_item(db_path, "ABL-OK", "RECON_AMOUNT_MISMATCH")
-    item = db.get_review(db.connect(db_path), rid)
+    item = using(db_path, db.get_review, rid)
     assert "750,100.00" in item["reason_detail"] and "100.00" in item["reason_detail"]
     from app.review import actions_allowed
     allowed = actions_allowed(item)
@@ -461,7 +471,7 @@ def test_detail_mismatch(env, db_path):
     res = run(db_path, statement(("ABL-OK", "CREDIT", "750000.00", "99999999")))
     assert res.differences["RECON_DETAIL_MISMATCH"] == 1
     rid = recon_item(db_path, "ABL-OK", "RECON_DETAIL_MISMATCH")
-    assert "cheque no" in db.get_review(db.connect(db_path), rid)["reason_detail"]
+    assert "cheque no" in using(db_path, db.get_review, rid)["reason_detail"]
 
 
 def test_reimporting_creates_no_duplicate_review_items(env, db_path):

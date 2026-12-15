@@ -1,0 +1,262 @@
+{
+  "info": {
+    "_postman_id": "6f1c2a52-6e4b-4d3c-9a7e-0b5c1d2e3f41",
+    "name": "Payment Clearing - bank webhooks",
+    "description": "One signed webhook per bank. Select the 'Payment Clearing - local' environment and put each bank's secret (from .env) in its BANK_SECRET_<BANK> Current value. The collection's pre-request script adds X-Timestamp and X-Signature.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "event": [
+    {
+      "listen": "prerequest",
+      "script": {
+        "type": "text/javascript",
+        "exec": [
+          "// Signs the request exactly as the matcher verifies it (matcher/app/security.py):",
+          "//   X-Timestamp = Unix time in seconds",
+          "//   X-Signature = lowercase hex HMAC-SHA256(secret, X-Timestamp + \".\" + raw body)",
+          "// The secret comes from the environment variable BANK_SECRET_<BANK> (same name as in .env).",
+          "const BANKS = {abl: \"ABL\", ubl: \"UBL\", hbl: \"HBL\", js: \"JS\", meezan: \"MEEZAN\", bok: \"BOK\"};",
+          "const path = pm.request.url.path.filter(function (p) { return p; });",
+          "const slug = String(path[path.length - 1] || \"\").toLowerCase();",
+          "const bank = BANKS[slug];",
+          "if (!bank) {",
+          "    throw new Error(\"Unknown bank '\" + slug + \"' in the URL: use /webhooks/abl, ubl, hbl, js, meezan or bok\");",
+          "}",
+          "const secretName = \"BANK_SECRET_\" + bank;",
+          "const secret = pm.environment.get(secretName);",
+          "if (!secret || secret.length < 32) {",
+          "    throw new Error(\"Set \" + secretName + \" in the selected Postman environment (copy it from .env)\");",
+          "}",
+          "",
+          "// A new transaction id (and message id) for every send. To test a duplicate,",
+          "// replace {{txn_id}} in the body with a fixed value and send twice.",
+          "function randomHex(n) {",
+          "    let s = \"\";",
+          "    for (let i = 0; i < n; i++) { s += \"0123456789ABCDEF\"[Math.floor(Math.random() * 16)]; }",
+          "    return s;",
+          "}",
+          "pm.variables.set(\"txn_id\", bank + \"-PM-\" + randomHex(10));",
+          "pm.variables.set(\"msg_id\", randomHex(8) + \"-\" + randomHex(4) + \"-\" + randomHex(4) + \"-\" + randomHex(12));",
+          "",
+          "// Resolve {{variables}} now and send exactly the text that is signed.",
+          "const body = pm.variables.replaceIn(pm.request.body.raw);",
+          "pm.request.body.update(body);",
+          "",
+          "const timestamp = Math.floor(Date.now() / 1000).toString();",
+          "const signature = CryptoJS.HmacSHA256(timestamp + \".\" + body, secret).toString(CryptoJS.enc.Hex);",
+          "pm.request.headers.upsert({key: \"X-Timestamp\", value: timestamp});",
+          "pm.request.headers.upsert({key: \"X-Signature\", value: signature});"
+        ]
+      }
+    },
+    {
+      "listen": "test",
+      "script": {
+        "type": "text/javascript",
+        "exec": [
+          "// Shows the matcher's answer in the Test Results tab.",
+          "pm.test(\"HTTP \" + pm.response.code, function () {",
+          "    pm.expect(pm.response.code).to.be.oneOf([200]);",
+          "});",
+          "const r = pm.response.json();",
+          "pm.test(\"Decision: \" + (r.decision || r.code) + (r.col_no ? \" \" + r.col_no : \"\")",
+          "        + (r.reason ? \" - \" + r.reason : (r.detail ? \" - \" + r.detail : \"\")), function () {});"
+        ]
+      }
+    }
+  ],
+  "item": [
+    {
+      "name": "ABL - credit 750,000.00 (cheque 10045871)",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"txnRef\": \"{{txn_id}}\",\n  \"accountNumber\": \"1001001001\",\n  \"accountType\": \"CD\",\n  \"amount\": \"750000.00\",\n  \"currency\": \"PKR\",\n  \"type\": \"CREDIT\",\n  \"chequeNo\": \"10045871\",\n  \"draweeBank\": \"MCB\",\n  \"valueDate\": \"2026-12-09\",\n  \"postedAt\": \"2026-12-09T10:15:00+05:00\",\n  \"narration\": \"CHEQUE Al-Madina Cement Traders\"\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        },
+        "url": {
+          "raw": "{{base_url}}/webhooks/abl",
+          "host": [
+            "{{base_url}}"
+          ],
+          "path": [
+            "webhooks",
+            "abl"
+          ]
+        },
+        "description": "ABL's own message format. On fresh demo data this credit matches exactly one REMITTED record, COL-10001 (Al-Madina Cement Traders), account 1001001001 (CD), so it clears. Sending it again uses a new txn_id: the record is then no longer REMITTED, so the answer is REVIEW / NO_MATCH. For EBS TEST, change the account, amount and value date to a real REMITTED receipt (python -m app.manage list-remitted); the answer is then WOULD_CLEAR (shadow mode) or CLEARED with an 'ebs' block showing the receipt's status before and after (write mode)."
+      }
+    },
+    {
+      "name": "UBL - credit 900,000.00 (cheque 10045872)",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"transaction\": {\n    \"id\": \"{{txn_id}}\",\n    \"type\": \"CR\",\n    \"amount_paisa\": 90000000,\n    \"currency\": \"PKR\",\n    \"value_date\": \"20261209\",\n    \"timestamp\": \"2026-12-09T11:00:00+05:00\"\n  },\n  \"account\": {\n    \"number\": \"2002002001\",\n    \"category\": \"CURRENT\"\n  },\n  \"instrument\": {\n    \"kind\": \"CHEQUE\",\n    \"number\": \"10045872\",\n    \"drawee\": \"MCB\"\n  },\n  \"remarks\": \"CHEQUE Ravi Hardware & Cement\"\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        },
+        "url": {
+          "raw": "{{base_url}}/webhooks/ubl",
+          "host": [
+            "{{base_url}}"
+          ],
+          "path": [
+            "webhooks",
+            "ubl"
+          ]
+        },
+        "description": "UBL's own message format. On fresh demo data this credit matches exactly one REMITTED record, COL-10008 (Ravi Hardware & Cement), account 2002002001 (CD), so it clears. Sending it again uses a new txn_id: the record is then no longer REMITTED, so the answer is REVIEW / NO_MATCH. For EBS TEST, change the account, amount and value date to a real REMITTED receipt (python -m app.manage list-remitted); the answer is then WOULD_CLEAR (shadow mode) or CLEARED with an 'ebs' block showing the receipt's status before and after (write mode)."
+      }
+    },
+    {
+      "name": "HBL - credit 500,000.00 (cheque 10045880)",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"TXN_ID\": \"{{txn_id}}\",\n  \"ACCT_NO\": \"3003003001\",\n  \"ACCT_TYPE\": \"CD\",\n  \"TXN_AMT\": \"500,000.00\",\n  \"CCY\": \"PKR\",\n  \"DR_CR\": \"C\",\n  \"TXN_CODE\": \"CLG\",\n  \"CHQ_NO\": \"10045880\",\n  \"DRAWEE\": \"MCB\",\n  \"VALUE_DT\": \"11-12-2026\",\n  \"TXN_DTTM\": \"11-12-2026 12:30:00\",\n  \"NARR\": \"CHEQUE Indus Builders Depot\"\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        },
+        "url": {
+          "raw": "{{base_url}}/webhooks/hbl",
+          "host": [
+            "{{base_url}}"
+          ],
+          "path": [
+            "webhooks",
+            "hbl"
+          ]
+        },
+        "description": "HBL's own message format. On fresh demo data this credit matches exactly one REMITTED record, COL-10016 (Indus Builders Depot), account 3003003001 (CD), so it clears. Sending it again uses a new txn_id: the record is then no longer REMITTED, so the answer is REVIEW / NO_MATCH. For EBS TEST, change the account, amount and value date to a real REMITTED receipt (python -m app.manage list-remitted); the answer is then WOULD_CLEAR (shadow mode) or CLEARED with an 'ebs' block showing the receipt's status before and after (write mode)."
+      }
+    },
+    {
+      "name": "JS - credit 1,800,000.00 (cheque 30077825)",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"event\": \"account.credited\",\n  \"event_id\": \"{{msg_id}}\",\n  \"occurred_at\": \"2026-12-11T09:45:00+05:00\",\n  \"data\": {\n    \"txn_ref\": \"{{txn_id}}\",\n    \"account\": {\n      \"number\": \"4004004001\",\n      \"product\": \"CURRENT_DEPOSIT\"\n    },\n    \"money\": {\n      \"value\": \"1800000.00\",\n      \"currency\": \"PKR\"\n    },\n    \"cheque\": {\n      \"serial\": \"30077825\",\n      \"bank\": \"HBL\"\n    },\n    \"booking_date\": \"2026-12-11\",\n    \"value_date\": \"2026-12-11\",\n    \"description\": \"CHEQUE Punjab Construction Supplies\"\n  }\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        },
+        "url": {
+          "raw": "{{base_url}}/webhooks/js",
+          "host": [
+            "{{base_url}}"
+          ],
+          "path": [
+            "webhooks",
+            "js"
+          ]
+        },
+        "description": "JS's own message format. On fresh demo data this credit matches exactly one REMITTED record, COL-10027 (Punjab Construction Supplies), account 4004004001 (CD), so it clears. Sending it again uses a new txn_id: the record is then no longer REMITTED, so the answer is REVIEW / NO_MATCH. For EBS TEST, change the account, amount and value date to a real REMITTED receipt (python -m app.manage list-remitted); the answer is then WOULD_CLEAR (shadow mode) or CLEARED with an 'ebs' block showing the receipt's status before and after (write mode)."
+      }
+    },
+    {
+      "name": "MEEZAN - credit 950,000.00 (cheque 55500131)",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"MsgId\": \"{{msg_id}}\",\n  \"NtryRef\": \"{{txn_id}}\",\n  \"Acct\": {\n    \"Id\": \"5005005001\",\n    \"Tp\": \"CACC\"\n  },\n  \"Amt\": {\n    \"Ccy\": \"PKR\",\n    \"Value\": \"950000.00\"\n  },\n  \"CdtDbtInd\": \"CRDT\",\n  \"RtrInd\": false,\n  \"ValDt\": \"2026-12-09\",\n  \"BookgDtTm\": \"2026-12-09T14:00:00+05:00\",\n  \"ChqNb\": \"55500131\",\n  \"DrweBk\": \"ALFALAH\",\n  \"AddtlInf\": \"CHEQUE Peshawar Cement House\"\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        },
+        "url": {
+          "raw": "{{base_url}}/webhooks/meezan",
+          "host": [
+            "{{base_url}}"
+          ],
+          "path": [
+            "webhooks",
+            "meezan"
+          ]
+        },
+        "description": "MEEZAN's own message format. On fresh demo data this credit matches exactly one REMITTED record, COL-10033 (Peshawar Cement House), account 5005005001 (CD), so it clears. Sending it again uses a new txn_id: the record is then no longer REMITTED, so the answer is REVIEW / NO_MATCH. For EBS TEST, change the account, amount and value date to a real REMITTED receipt (python -m app.manage list-remitted); the answer is then WOULD_CLEAR (shadow mode) or CLEARED with an 'ebs' block showing the receipt's status before and after (write mode)."
+      }
+    },
+    {
+      "name": "BOK - credit 540,000.00 (cash)",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"ref_no\": \"{{txn_id}}\",\n  \"acc\": \"6006006001\",\n  \"acc_type\": \"cd\",\n  \"amt\": 540000.00,\n  \"ccy\": \"PKR\",\n  \"txn\": \"credit\",\n  \"chq\": null,\n  \"chq_bank\": null,\n  \"val_date\": \"2026/12/09\",\n  \"time\": \"15:20:00\",\n  \"memo\": \"CASH Margalla Traders\"\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        },
+        "url": {
+          "raw": "{{base_url}}/webhooks/bok",
+          "host": [
+            "{{base_url}}"
+          ],
+          "path": [
+            "webhooks",
+            "bok"
+          ]
+        },
+        "description": "BOK's own message format. On fresh demo data this credit matches exactly one REMITTED record, COL-10041 (Margalla Traders), account 6006006001 (CD), so it clears. Sending it again uses a new txn_id: the record is then no longer REMITTED, so the answer is REVIEW / NO_MATCH. For EBS TEST, change the account, amount and value date to a real REMITTED receipt (python -m app.manage list-remitted); the answer is then WOULD_CLEAR (shadow mode) or CLEARED with an 'ebs' block showing the receipt's status before and after (write mode)."
+      }
+    }
+  ]
+}

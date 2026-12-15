@@ -6,15 +6,19 @@ everything else goes to a review queue with a reason. See [PLAN.md](PLAN.md) for
 the matching rules and the decisions taken so far.
 
 The prototype runs on plain Python with a single SQLite file (`db/dev.sqlite`). It needs no
-Docker and no Oracle.
+Docker and no Oracle. An optional Oracle backend reads the EBS TEST database in shadow mode
+(see the end of this file).
 
 ## What's here
 
 ```
 db/schema.sql            Tables: COLLECTIONS, BANK_TXNS, REVIEW_QUEUE, AUDIT_LOG
+db/oracle_schema.sql     Our own tables on Oracle (BANK_TXNS, DECISIONS, REVIEW_QUEUE, AUDIT_LOG)
 db/seed.sql              50 REMITTED records + 2 decoys; tricky cases labelled [T1]..[T12]
 db/dev.sqlite            The database (created by reset-db; not in version control)
-matcher/app/db.py        ALL database access (standard SQL, named :binds)
+matcher/app/db.py        SQLite database access (standard SQL, named :binds)
+matcher/app/db_oracle.py Oracle EBS TEST access, shadow or write mode (DB_BACKEND=oracle)
+matcher/app/store.py     Picks db.py or db_oracle.py from DB_BACKEND
 matcher/app/matching.py  The matching engine: pure Python, no database
 matcher/app/clearing.py  Processes one bank txn in ONE database transaction
 matcher/app/money.py     Decimal <-> integer paisa; refuses floats
@@ -25,6 +29,7 @@ matcher/app/webhooks.py  The webhook endpoint: checks, then save + match
 matcher/app/security.py  HMAC-SHA256 signature and timestamp checks
 matcher/app/adapters.py  One adapter per bank: its JSON -> our BankTxn
 matcher/app/fakebank.py  Fake bank simulator (sends signed test notifications)
+matcher/app/postman.py   Writes the Postman collection (postman/)
 matcher/app/web.py       Finance pages (login, dashboard, queue, cleared, audit,
                          reconciliation, and the Test Bank page in dev only)
 matcher/app/auth.py      Password hashing, sessions, CSRF, login lockout
@@ -33,7 +38,8 @@ matcher/app/review.py    The finance actions: clear / reject / reversal handled 
 matcher/app/recon.py     Daily bank statement reconciliation (CSV import + compare)
 matcher/app/templates/   HTML pages (Jinja2); matcher/app/static/ holds the CSS
 matcher/tests/           pytest suite
-.env                     Per-bank webhook secrets (created by make-env; never commit)
+.env                     Per-bank webhook secrets and Oracle settings (never commit)
+postman/                 Postman collection + environment (no secrets)
 ```
 
 ## Set up (once)
@@ -133,13 +139,48 @@ Each bank posts to `POST /webhooks/{bank}`, where `{bank}` is `abl`, `ubl`, `hbl
 
 | Answer | When |
 |---|---|
-| `200 {"status":"processed","decision":"CLEARED"/"REVIEW",...}` | valid message, saved and matched |
+| `200 {"status":"processed","decision":"CLEARED"/"REVIEW",...}` | valid message, saved and matched (`WOULD_CLEAR` on the Oracle backend) |
 | `200 {"status":"duplicate",...}` | the same (bank, txn_id) was already received; the bank can stop retrying |
 | `401` `BAD_SIGNATURE` / `STALE_TIMESTAMP` / `MISSING_HEADERS` / `BAD_TIMESTAMP` / `BANK_NOT_CONFIGURED` | failed authentication |
 | `404 UNKNOWN_BANK`, `413 TOO_LARGE`, `400 BAD_PAYLOAD` | unknown bank, body over 64 KB, unreadable message |
 
 Rejected calls are written to `AUDIT_LOG` (action `REJECTED`, with the raw body). They are
 never saved as bank transactions and never reach matching.
+
+## Test the webhooks with Postman
+
+`postman/collection.json` has one request per bank, each with a sample body in that
+bank's own format. Its pre-request script adds `X-Timestamp` and computes `X-Signature`
+the same way the matcher checks it: lowercase hex HMAC-SHA256 of
+`X-Timestamp + "." + raw body`, using the bank's secret. The secret is read from a Postman
+environment variable named like the `.env` setting, for example `BANK_SECRET_ABL`. The
+files contain no secrets.
+
+1. Start the matcher (`start.bat`). For the samples to clear, use fresh demo data:
+   `python -m app.manage reset-db`, or **Reset demo data** on the Test Bank page.
+2. In Postman, choose **Import** and select both files in the `postman` folder:
+   `collection.json` and `environment.example.json`.
+3. Open **Environments → Payment Clearing - local**. For each `BANK_SECRET_<BANK>`, paste
+   the value from your `.env` into **Current value**, not Initial value. Current values stay
+   on your computer; initial values are synced to your Postman account. Save.
+   `base_url` is `http://127.0.0.1:8000`.
+4. Select that environment (top right), open **Payment Clearing - bank webhooks** and send
+   any request. The response, and the **Test Results** tab, show the decision. For example,
+   `CLEARED COL-10001` (on the Oracle backend: `WOULD_CLEAR`).
+
+Things to try:
+
+- **Send the same request again.** Each send gets a new `txn_id`, and the record is now
+  CLEARED, so the answer is `REVIEW` / `NO_MATCH`.
+- **Duplicate.** Replace `{{txn_id}}` in the body with a fixed value, such as `ABL-DUP-1`,
+  and send twice. The second answer is `"status": "duplicate"`.
+- **Wrong secret.** Change a secret's Current value: `401 BAD_SIGNATURE`.
+- **Unmatched amount.** Change the amount in the body: `REVIEW` / `NO_MATCH`. The signature
+  is computed after your edit, so the change is accepted as a genuine message.
+
+If the bodies or the signing rule change in the code, run `python -m app.postman` (from
+`matcher`) to regenerate both files. A test fails if the files are out of date, and another
+test runs the pre-request script (in Node.js) against the real webhook.
 
 ## Finance review page
 
@@ -164,6 +205,12 @@ To change a password (the user is logged out everywhere and must log in again):
 ```powershell
 python -m app.manage set-password USERNAME
 ```
+
+**Temporary passwords:** add `--temporary` to `create-user` or `set-password`. A random
+password is generated and printed once. At their first login the user is sent to
+**Change password** and can't open any other page or act on anything until they choose
+their own. Anyone can also change their own password from the "Change password" link at
+the top right.
 
 ### Open it
 
@@ -284,12 +331,43 @@ or shared server.** A brown bar at the top of every page shows when dev mode is 
 - **Each bank transaction is processed in one database transaction.** The clearing, the
   bank transaction's status and the audit row are saved together, or none of them are.
 
-## Moving to the company's Oracle test system later
+## Oracle backend (EBS TEST database only)
 
-All SQL is in `matcher/app/db.py` and uses standard SQL with named binds, which the Oracle
-driver also accepts. To point it at Oracle you would change:
+`DB_BACKEND=oracle` connects to the Oracle EBS **TEST** database through python-oracledb in thin
+mode, so no Oracle client is installed. Settings are in `.env`: `ORA_USER`, `ORA_PASSWORD`,
+`ORA_DSN`, `ORA_TEST_DB_NAME`, `ALLOW_EBS_WRITE`, `EBS_SCHEMA` (default `APPS`), `EBS_ORG_ID`
+(default 82, KCCL) and `COMPANY_ACCOUNTS`.
 
-- `connect()`, to use `oracledb.connect(...)`;
-- the conversion helpers at the top of `db.py` (`_amount_*`, `_date_*`), because Oracle
-  stores amounts as NUMBER(15,2) and dates as DATE;
-- the table and column names, to match the EBS test system.
+- **Records:** EBS AR cash receipts, keyed by `CASH_RECEIPT_ID`, read from
+  `AR_CASH_RECEIPTS_ALL`. The query joins the current `AR_CASH_RECEIPT_HISTORY_ALL` row
+  (status), `CE_BANK_ACCT_USES_ALL` and `CE_BANK_ACCOUNTS`. It is limited to operating unit 82
+  and PKR. The maturity date is the PMT due date (`AR_PAYMENT_SCHEDULES_ALL`). The Salesforce
+  ID is parsed from `COMMENTS` (`[SFDC:...]`). REMITTED receipts are candidates; CLEARED ones are
+  read only for the returned-cheque rule.
+- **Shadow mode** (`ALLOW_EBS_WRITE=false`): a unique match is recorded as `WOULD_CLEAR`, and EBS
+  is not changed.
+- **Write mode** (`ALLOW_EBS_WRITE=true`): the receipt is locked and re-read, then
+  `clear_in_ebs()` is called, then the status is re-read and must be CLEARED. This commits in one
+  transaction with our `BANK_TXNS` and `AUDIT_LOG` rows. If clearing fails, the EBS part is rolled
+  back and the payment goes to review as `EBS_CLEAR_FAILED` (HIGH). The webhook response includes
+  `ebs.status_before` and `ebs.status_after`. **`clear_in_ebs()` is not implemented yet**: we are
+  waiting for the method from the Oracle team. Until it is, the server refuses to start with
+  `ALLOW_EBS_WRITE=true`.
+- **Safety:** the connection is refused if the database reached is not `ORA_TEST_DB_NAME`, or if
+  the user is APPS, SYS, SYSTEM or another EBS owner.
+- **Our tables:** `db/oracle_schema.sql` (`BANK_TXNS`, `DECISIONS`, `REVIEW_QUEUE`, `AUDIT_LOG`).
+- **Finance pages:** switched off with this backend.
+
+Commands (from `matcher`):
+
+```powershell
+..\.venv\Scripts\python -m app.manage check-oracle            # connection, REMITTED count/total, mode
+..\.venv\Scripts\python -m app.manage create-oracle-schema    # our 4 tables
+..\.venv\Scripts\python -m app.manage list-remitted [--account N] [--limit N]
+..\.venv\Scripts\python -m app.manage show-receipt <cash_receipt_id or receipt number>
+..\.venv\Scripts\python -m app.manage shadow-report [--days N]
+```
+
+The DBA must grant SELECT on `AR_CASH_RECEIPTS_ALL`, `AR_CASH_RECEIPT_HISTORY_ALL`,
+`AR_PAYMENT_SCHEDULES_ALL`, `CE_BANK_ACCT_USES_ALL` and `CE_BANK_ACCOUNTS`. Write mode will also
+need EXECUTE on the clearing API.

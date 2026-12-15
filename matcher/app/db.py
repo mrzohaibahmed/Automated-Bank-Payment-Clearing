@@ -1,7 +1,9 @@
-"""All database access lives here. No other module contains SQL.
+"""SQLite database access (DB_BACKEND=sqlite, the default). All SQLite SQL lives here.
 
-Portability rules, so this module can later be pointed at the company's
-Oracle test system:
+The Oracle EBS TEST backend is db_oracle.py, with the same functions for the
+clearing step; app/store.py picks one. No other module contains SQL.
+
+Portability rules:
   * Queries use standard SQL only, with named binds (:name); both sqlite3
     and python-oracledb accept that style.
   * No LIMIT, RETURNING, upserts, or SQLite date functions in queries.
@@ -53,6 +55,12 @@ class SeedCheckError(RuntimeError):
 # request held the write lock, or inserted the same (bank, txn_id) first.
 # (python-oracledb has exceptions with the same DB-API names.)
 RETRYABLE_ERRORS = (sqlite3.OperationalError, sqlite3.IntegrityError)
+
+
+
+def shadow_mode() -> bool:
+    """The demo database really clears records (db_oracle.py may run in shadow mode)."""
+    return False
 
 
 # ---------------------------------------------------------------- conversions
@@ -378,7 +386,8 @@ def get_collection(conn: sqlite3.Connection, col_no: str) -> dict[str, Any] | No
 
 
 def clear_collection(conn: sqlite3.Connection, col_no: str, bank: str, txn_id: str,
-                     cleared_by: str, cleared_at: str) -> int:
+                     cleared_by: str, cleared_at: str, *, value_date: date | None = None,
+                     amount: Decimal | None = None) -> int:
     """Mark one record CLEARED. Only succeeds if it is still REMITTED.
 
     Returns the number of rows changed (1, or 0 if someone else changed it first).

@@ -64,7 +64,7 @@ def test_health_reports_seed_totals(db_path, monkeypatch):
     monkeypatch.setenv("SQLITE_PATH", str(db_path))
     from app.main import app
     body = TestClient(app).get("/health").json()
-    assert body == {"status": "ok", "database": "ok",
+    assert body == {"status": "ok", "database": "ok", "backend": "sqlite", "shadow_mode": False,
                     "remitted_count": 50, "remitted_total": "48764084.07"}
 
 

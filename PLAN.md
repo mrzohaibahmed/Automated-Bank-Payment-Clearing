@@ -36,7 +36,8 @@ log together with the raw bank message.
  +--------------------------------------------------------------+
                                       |
                                       v
-            SQLite file db/dev.sqlite  (later: company Oracle test system)
+            SQLite file db/dev.sqlite   or   Oracle EBS TEST (DB_BACKEND=oracle):
+                                             EBS read only + our own schema, shadow mode
             COLLECTIONS  BANK_TXNS  REVIEW_QUEUE  AUDIT_LOG
 ```
 
@@ -45,10 +46,12 @@ log together with the raw bank message.
 - **`matching.py` is pure.** It takes a bank transaction and a list of collection
   records, and returns a decision. It never touches the database, so every rule can be
   tested quickly and in isolation.
-- **`db.py` is the only module with SQL.** It uses standard SQL with named binds
-  (`:name`), which both `sqlite3` and `python-oracledb` accept. Moving to the company's
-  Oracle test system means changing `connect()`, the amount and date conversion helpers,
-  and the table and column names. Nothing outside `db.py` changes.
+- **Only `db.py` (SQLite) and `db_oracle.py` (Oracle) contain SQL.** They offer the same
+  functions to the clearing step, and `store.py` picks one from `DB_BACKEND`. The Oracle
+  backend reads EBS collections (view and column names from `.env`), writes only to our own
+  schema, and runs in **shadow mode**: a unique match is recorded as `WOULD_CLEAR`, and EBS
+  is never updated. `clear_in_ebs()` is the single place where the real EBS call will go,
+  once the Oracle team provides the official API.
 - **`clearing.py` makes each bank transaction all-or-nothing.** The clearing, the bank
   transaction's status and the audit row commit together. If any step fails, nothing is
   saved.
@@ -123,5 +126,5 @@ than being cleared. Any of them can be changed once the business confirms.
 | 4 | Finance review page: login (VIEWER/APPROVER), dashboard, review queue (HIGH first), side-by-side item view, manual clear / reject / reversal handled, cleared list and audit search (197 tests) | **Done** |
 | 5 | Reversal split ("Mark reversal handled" vs "Record reversed in Oracle" with the Oracle reference); Test Bank page and Reset demo data (dev only); daily statement reconciliation (CSV import, differences as HIGH review items, statement total vs cleared total per account) | **Done**, in review |
 | 6 | Polling for banks that can't push webhooks | Waiting for real bank API docs |
-| 7 | Point `db.py` at the company's Oracle test system and rerun the tests | |
+| 7 | Oracle backend for EBS TEST: python-oracledb thin mode, EBS read only, our own schema (`db/oracle_schema.sql`), shadow mode (`WOULD_CLEAR`), `check-oracle`; Postman collection for the webhooks | **Built**, in review. Needs the EBS view name, column mapping and a test user to run |
 | 8 | Hardening: webhook signatures, secrets, retries, monitoring | |
