@@ -1,6 +1,6 @@
 @echo off
 rem ============================================================
-rem  Payment Clearing prototype - stop the server
+rem  Payment Clearing matcher - stop the server
 rem  Stops only the Payment Clearing server listening on port 8000
 rem  (a python process running app.main:app). Nothing else is touched.
 rem ============================================================

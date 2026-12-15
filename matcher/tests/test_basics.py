@@ -1,12 +1,10 @@
-"""Money, working days, seed self-check and /health."""
+"""Money and working days."""
 
 from datetime import date
 from decimal import Decimal
 
 import pytest
-from fastapi.testclient import TestClient
 
-from app import db
 from app.money import from_paisa, to_decimal, to_paisa
 from app.workdays import add_working_days, within_working_days
 
@@ -42,34 +40,3 @@ def test_holiday_is_skipped():
 
 def test_value_date_before_base_is_outside_window():
     assert not within_working_days(date(2026, 12, 9), date(2026, 12, 10), 3)
-
-
-# ------------------------------------------------------------ seed self-check
-def test_seed_self_check_passes(tmp_path):
-    stats = db.reset_database(tmp_path / "s.sqlite")
-    assert stats["remitted_count"] == 50
-    assert stats["remitted_total"] == Decimal("48764084.07")
-
-
-def test_seed_self_check_failure_deletes_the_database(tmp_path, monkeypatch):
-    monkeypatch.setitem(db.SEED_EXPECTED, "remitted_count", 49)
-    path = tmp_path / "s.sqlite"
-    with pytest.raises(db.SeedCheckError, match="remitted_count"):
-        db.reset_database(path)
-    assert not path.exists()
-
-
-# ------------------------------------------------------------ /health
-def test_health_reports_seed_totals(db_path, monkeypatch):
-    monkeypatch.setenv("SQLITE_PATH", str(db_path))
-    from app.main import app
-    body = TestClient(app).get("/health").json()
-    assert body == {"status": "ok", "database": "ok", "backend": "sqlite", "shadow_mode": False,
-                    "remitted_count": 50, "remitted_total": "48764084.07"}
-
-
-def test_health_without_database_is_503(tmp_path, monkeypatch):
-    monkeypatch.setenv("SQLITE_PATH", str(tmp_path / "missing.sqlite"))
-    from app.main import app
-    r = TestClient(app).get("/health")
-    assert r.status_code == 503 and r.json()["database"] == "unreachable"

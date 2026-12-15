@@ -1,116 +1,128 @@
-"""POST /webhooks/{bank}: receive one bank notification.
+"""POST /webhooks/{bank}: receive one bank notification and decide, statelessly.
 
-Order of checks (nothing is saved or matched until all pass):
+Order of checks (nothing is read from Oracle until all pass):
   1. known bank          -> else 404
   2. body size           -> else 413
   3. secret configured, headers present, HMAC signature valid,
      timestamp within 5 minutes                      -> else 401
   4. payload understood by that bank's adapter       -> else 400
-Every rejection is written to AUDIT_LOG (action REJECTED) and never reaches matching.
+Every rejection is logged to the console and never reaches matching.
 
-A valid message is processed (saved + matched) in one database transaction and
-answered with 200 and the decision. A repeat of an earlier message is answered
-200 {"status": "duplicate"}, so the bank stops retrying.
+Then: read the REMITTED and CLEARED receipts on that account with exactly that amount
+from Oracle EBS TEST, apply the matching rules, and answer 200 with one of:
+  would_clear      exactly one REMITTED receipt matches (shadow mode: nothing changed)
+  cleared          write mode: the clearing program ran and the receipt is now CLEARED
+  clear_failed     write mode: the program could not run or the receipt is not CLEARED
+  duplicate        the matching receipt is already CLEARED
+  no_match / ambiguous / returned_cheque / source_data_problem: nothing changed
+Oracle unreachable -> 503, so the bank retries later.
+Nothing is stored anywhere: every request and decision is logged to the console only.
 """
 
 import logging
 from typing import Any
 
+import oracledb
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
-from . import adapters, store
-from .clearing import process_with_retry
-from .config import BANK_SLUGS, MAX_BODY_BYTES, bank_secret
+from . import adapters, db
+from .config import BANK_SLUGS, MAX_BODY_BYTES, ConfigError, bank_secret
+from .matching import match
+from .models import BankTxn, SourceDataError
 from .security import AuthError, verify
 
 log = logging.getLogger("matcher.webhooks")
 router = APIRouter()
 
-_MAX_LOGGED_BODY = 4000
-
-
-def _log_rejection(bank: str, code: str, detail: str, body: bytes, client: str | None) -> None:
-    """Record a rejected call. Never raises: a logging failure must not change the answer."""
-    log.warning("Rejected webhook bank=%s code=%s client=%s: %s", bank, code, client, detail)
-    try:
-        db = store.current()
-        conn = db.connect()
-        try:
-            with db.transaction(conn):
-                db.add_audit(conn, actor="webhook", action="REJECTED", bank=bank[:20],
-                             decision="NONE", reason=f"{code}: {detail}",
-                             raw_message=body[:_MAX_LOGGED_BODY].decode("utf-8", "replace"),
-                             details={"client": client, "body_bytes": len(body)})
-        finally:
-            conn.close()
-    except Exception:  # noqa: BLE001
-        log.exception("Could not write rejection to the audit log")
+_MAX_LOGGED_BODY = 500
 
 
 def _reject(status: int, bank: str, code: str, detail: str, body: bytes,
             client: str | None) -> JSONResponse:
-    _log_rejection(bank, code, detail, body, client)
+    log.warning("REJECTED bank=%s code=%s client=%s: %s | body=%r", bank[:20], code, client, detail,
+                body[:_MAX_LOGGED_BODY].decode("utf-8", "replace"))
     return JSONResponse(status_code=status,
                         content={"status": "rejected", "code": code, "detail": detail})
 
 
+def decide(txn: BankTxn) -> dict[str, Any]:
+    """Match one bank transaction against EBS and, in write mode, clear it."""
+    s = db.current_settings()
+    out: dict[str, Any] = {"bank": txn.bank, "txn_id": txn.txn_id, "txn_type": txn.txn_type,
+                           "amount": str(txn.amount), "account_no": txn.account_no,
+                           "value_date": txn.value_date.isoformat() if txn.value_date else None,
+                           "mode": "WRITE" if s.allow_write else "SHADOW"}
+    with db.connection() as conn:
+        try:
+            receipts = ([] if txn.txn_type == "CHEQUE_RETURNED"
+                        else db.receipts_for(conn, s, txn.account_no, txn.amount))
+        except SourceDataError as exc:
+            return {**out, "status": "source_data_problem",
+                    "reason": f"EBS receipts could not be read safely, so nothing was decided: {exc}"}
+        v = match(txn, receipts)
+        out.update(status=v.status, reason=v.reason,
+                   candidates=[r.brief() for r in v.candidates],
+                   trace=[{"step": name, "remaining": list(ids)} for name, ids in v.trace])
+        if v.status != "match":
+            return out
+        out["receipt"] = v.receipt.brief()
+        if not s.allow_write:
+            out.update(status="would_clear", reason=v.reason + ". Shadow mode: EBS not changed.")
+            return out
+        try:
+            out["ebs"] = db.clear_receipt(conn, s, v.receipt, txn)
+            out["status"] = "cleared"
+        except db.ClearError as exc:
+            out.update(status="clear_failed", reason=str(exc), ebs=exc.details)
+        except oracledb.Error as exc:
+            out.update(status="clear_failed", reason=f"Oracle error while clearing: {exc}",
+                       ebs={"cash_receipt_id": v.receipt.cash_receipt_id})
+    return out
+
+
 def _handle(bank: str, body: bytes, timestamp: str | None, signature: str | None,
             client: str | None) -> JSONResponse:
-    # 3. Authentication: before anything is parsed or saved
     try:
         verify(bank_secret(bank), timestamp, signature, body)
     except AuthError as exc:
         return _reject(401, bank, exc.code, exc.detail, body, client)
-
-    # 4. Understand the payload
     try:
         txn = adapters.to_bank_txn(bank, body)
     except adapters.PayloadError as exc:
         return _reject(400, bank, "BAD_PAYLOAD", str(exc), body, client)
 
-    # 5. Save + match, in one transaction (retried if a concurrent retry got in the way)
-    result = process_with_retry(txn)
-    content: dict[str, Any] = {
-        "status": "duplicate" if result.outcome == "DUPLICATE" else "processed",
-        # True on the Oracle backend: nothing is cleared, WOULD_CLEAR is only recorded
-        "shadow_mode": store.current().shadow_mode(),
-        "bank": txn.bank,
-        "txn_id": txn.txn_id,
-        "decision": result.outcome,
-        "reason_code": result.reason_code,
-        "reason": result.reason_detail,
-        "col_no": result.col_no,
-        "priority": result.priority,
-    }
-    if result.ebs:
-        # Oracle write mode: the EBS receipt and its status re-read before and after clearing
-        content["ebs"] = result.ebs
-    return JSONResponse(status_code=200, content=content)
+    log.info("RECEIVED %s %s %s %s to %s value_date=%s cheque=%s client=%s", txn.bank, txn.txn_id,
+             txn.txn_type, txn.amount, txn.account_no, txn.value_date, txn.cheque_no, client)
+    try:
+        result = decide(txn)
+    except (oracledb.Error, ConfigError) as exc:
+        log.error("ORACLE UNAVAILABLE %s %s: %s", txn.bank, txn.txn_id, exc)
+        return JSONResponse(status_code=503, content={
+            "status": "unavailable", "bank": txn.bank, "txn_id": txn.txn_id,
+            "detail": "Oracle EBS TEST could not be read; nothing was decided. Retry later."})
+    log.info("DECISION %s %s -> %s: %s%s", txn.bank, txn.txn_id, result["status"], result["reason"],
+             f" | ebs={result['ebs']}" if "ebs" in result else "")
+    return JSONResponse(status_code=200, content=result)
 
 
 @router.post("/webhooks/{bank_slug}")
 async def receive(bank_slug: str, request: Request) -> JSONResponse:
     client = request.client.host if request.client else None
 
-    # 1. Known bank?
     bank = BANK_SLUGS.get(bank_slug.lower())
     if bank is None:
         body = await request.body()
-        return await run_in_threadpool(_reject, 404, bank_slug, "UNKNOWN_BANK",
-                                       f"Unknown bank {bank_slug[:20]!r}", body, client)
+        return _reject(404, bank_slug, "UNKNOWN_BANK", f"Unknown bank {bank_slug[:20]!r}", body, client)
 
-    # 2. Size limit (checked on the header first, then on what was actually read)
     declared = request.headers.get("content-length")
     if declared and declared.isdigit() and int(declared) > MAX_BODY_BYTES:
-        return await run_in_threadpool(_reject, 413, bank, "TOO_LARGE",
-                                       f"Body over {MAX_BODY_BYTES} bytes", b"", client)
+        return _reject(413, bank, "TOO_LARGE", f"Body over {MAX_BODY_BYTES} bytes", b"", client)
     body = await request.body()
     if len(body) > MAX_BODY_BYTES:
-        return await run_in_threadpool(_reject, 413, bank, "TOO_LARGE",
-                                       f"Body over {MAX_BODY_BYTES} bytes", b"", client)
+        return _reject(413, bank, "TOO_LARGE", f"Body over {MAX_BODY_BYTES} bytes", b"", client)
 
-    # Database work runs in a worker thread so the server stays responsive.
+    # Oracle work (and the wait for the clearing program) runs in a worker thread.
     return await run_in_threadpool(_handle, bank, body, request.headers.get("x-timestamp"),
                                    request.headers.get("x-signature"), client)

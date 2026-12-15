@@ -1,4 +1,4 @@
-"""Money helpers. Amounts are Decimal in Python and integer paisa in SQLite.
+"""Money helpers. Amounts are always Decimal (Oracle NUMBER is fetched as Decimal), never float.
 
 Floats are refused everywhere: a float can't represent most paisa amounts exactly.
 """

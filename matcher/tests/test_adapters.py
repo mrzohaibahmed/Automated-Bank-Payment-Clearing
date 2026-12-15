@@ -1,7 +1,6 @@
 """Each bank adapter: a hand-written sample in that bank's format -> the right BankTxn.
 
-The samples are written by hand (not produced by the fake bank) so that a bug
-in the fake bank's encoder can't hide the same bug in an adapter.
+The samples are written by hand in each bank's format.
 """
 
 from datetime import date
@@ -9,7 +8,6 @@ from decimal import Decimal
 
 import pytest
 
-from app import fakebank
 from app.adapters import PayloadError, to_bank_txn
 
 EXPECTED_CREDIT = dict(account_no=None, account_type="CD", amount=Decimal("750000.10"),
@@ -79,17 +77,6 @@ def test_adapter_parses_its_banks_returned_cheque_format(bank):
     t = to_bank_txn(bank, RETURNS[bank].encode())
     assert (t.txn_type, t.account_type, t.amount, t.cheque_no) == \
            ("CHEQUE_RETURNED", "PLS", Decimal("5.00"), "9")
-
-
-@pytest.mark.parametrize("bank", list(SAMPLES))
-@pytest.mark.parametrize("txn_type", ["CREDIT", "CHEQUE_RETURNED"])
-def test_fake_bank_format_round_trips_through_adapter(bank, txn_type):
-    m = fakebank.Msg(bank=bank, txn_id="RT-1", account_no="123", account_type="PLS",
-                     amount=Decimal("1234567.89"), value_date=date(2026, 12, 20),
-                     txn_type=txn_type, cheque_no="00012345", drawee_bank="UBL")
-    t = to_bank_txn(bank, fakebank.body_for(m))
-    assert (t.txn_id, t.account_no, t.account_type, t.amount, t.txn_type, t.cheque_no, t.value_date) == \
-           ("RT-1", "123", "PLS", Decimal("1234567.89"), txn_type, "00012345", date(2026, 12, 20))
 
 
 # ---------------------------------------------------------------- bad payloads

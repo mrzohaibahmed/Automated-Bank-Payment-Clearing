@@ -1,4 +1,4 @@
-"""Domain objects shared by the matching engine and the database layer."""
+"""Domain objects shared by the bank adapters, the matching rules and the Oracle module."""
 
 from dataclasses import dataclass, field
 from datetime import date
@@ -10,27 +10,12 @@ BANKS = frozenset({"ABL", "UBL", "HBL", "JS", "MEEZAN", "BOK"})
 ACCOUNT_TYPES = frozenset({"CD", "PLS"})
 TXN_TYPES = frozenset({"CREDIT", "CHEQUE_RETURNED"})
 
+REMITTED, CLEARED = "REMITTED", "CLEARED"
+
 
 class SourceDataError(Exception):
-    """A collection record from the source system can't be read safely.
-
-    The matcher then sends the bank txn to review instead of deciding on
-    partial data (a skipped record could make another one look unique).
-    """
-
-
-class ClearFailed(Exception):
-    """Clearing in the source system (EBS) failed. Its changes were undone; the bank txn
-    goes to review instead."""
-
-
-@dataclass(frozen=True)
-class ClearOutcome:
-    """What a backend's clear_collection did: rows changed (1, or 0 if the record was no
-    longer REMITTED) and details for the response (e.g. EBS status before/after)."""
-
-    changed: int
-    ebs: dict = field(default_factory=dict)
+    """An EBS receipt can't be read safely. The request is then answered without
+    deciding: a skipped receipt could make another one look unique."""
 
 
 @dataclass(frozen=True)
@@ -69,32 +54,43 @@ class BankTxn:
 
 
 @dataclass(frozen=True)
-class Collection:
-    """One EBS collection record (COL-xxxxx)."""
+class Receipt:
+    """One EBS AR cash receipt (AR_CASH_RECEIPTS_ALL + its current status)."""
 
-    col_no: str
-    customer: str
+    cash_receipt_id: int
+    receipt_number: str | None
     amount: Decimal
-    payment_mode: str
+    payment_mode: str                 # CHEQUE or CASH (worked out from ATTRIBUTE7/ATTRIBUTE8)
     receipt_date: date
-    maturity_date: date | None
-    cheque_no: str | None
-    bank_ref: str | None
-    remit_bank: str
-    remit_account: str
-    account_type: str
-    status: str
-    customer_bank: str | None = None
+    maturity_date: date | None        # PMT payment schedule due date
+    cheque_no: str | None             # ATTRIBUTE7
+    bank_account_num: str             # digits only
+    bank_account_id: int
+    status: str                       # REMITTED or CLEARED
+    sfdc_id: str | None = None        # [SFDC:...] in COMMENTS
+
+    def brief(self) -> dict:
+        """For the webhook response."""
+        return {"cash_receipt_id": self.cash_receipt_id, "receipt_number": self.receipt_number,
+                "sfdc_id": self.sfdc_id, "amount": str(self.amount), "status": self.status,
+                "payment_mode": self.payment_mode, "cheque_no": self.cheque_no,
+                "receipt_date": self.receipt_date.isoformat(),
+                "maturity_date": self.maturity_date.isoformat() if self.maturity_date else None}
 
 
 @dataclass(frozen=True)
-class Decision:
-    """What the engine decided for one bank transaction."""
+class Verdict:
+    """What the matching rules decided for one bank transaction.
 
-    outcome: str                      # 'CLEAR' or 'REVIEW'
-    reason_code: str
-    reason_detail: str
-    col_no: str | None = None         # the record to clear / the record concerned
-    priority: str = "NORMAL"          # 'HIGH' or 'NORMAL' (review only)
-    candidates: tuple[str, ...] = ()
-    trace: tuple[tuple[str, tuple[str, ...]], ...] = field(default=())  # (step, remaining col_nos)
+    status: match        exactly one REMITTED receipt survives every rule (and no CLEARED one)
+            duplicate    only already-CLEARED receipts survive: this payment was cleared before
+            ambiguous    two or more survive (or REMITTED and CLEARED together)
+            no_match     none survives, or the transaction can't be matched (reason says why)
+            returned_cheque  a returned cheque: never clears anything
+    """
+
+    status: str
+    reason: str
+    receipt: Receipt | None = None             # status match: the one to clear
+    candidates: tuple[Receipt, ...] = ()
+    trace: tuple[tuple[str, tuple[int, ...]], ...] = field(default=())

@@ -3,22 +3,7 @@ from decimal import Decimal
 
 import pytest
 
-from app import db
-from app.models import BankTxn
-
-
-@pytest.fixture
-def db_path(tmp_path):
-    path = tmp_path / "test.sqlite"
-    db.reset_database(path)
-    return path
-
-
-@pytest.fixture
-def conn(db_path):
-    c = db.connect(db_path)
-    yield c
-    c.close()
+from app.models import BankTxn, Receipt
 
 
 @pytest.fixture
@@ -36,26 +21,35 @@ def bank_secrets(monkeypatch):
 
 
 @pytest.fixture
-def client(db_path, bank_secrets, monkeypatch):
-    """The FastAPI app, wired to this test's database."""
+def client(bank_secrets):
+    """The FastAPI app WITHOUT its startup (no Oracle connection is made)."""
     from fastapi.testclient import TestClient
 
     from app.main import app
-    monkeypatch.setenv("SQLITE_PATH", str(db_path))
     return TestClient(app)
 
 
 _counter = 0
 
 
-def txn(bank, account_no, account_type, amount, value_date, *, txn_id=None,
-        txn_type="CREDIT", cheque_no=None, currency="PKR", drawee_bank=None):
+def txn(account_no, amount, value_date, *, bank="ABL", txn_id=None, txn_type="CREDIT",
+        cheque_no=None, currency="PKR", account_type="CD"):
     """Build a bank transaction. amount is a string, never a float."""
     global _counter
     _counter += 1
     return BankTxn(
         bank=bank, txn_id=txn_id or f"{bank}-T{_counter:05d}", account_no=account_no,
         account_type=account_type, amount=Decimal(amount), txn_type=txn_type,
-        currency=currency, cheque_no=cheque_no, drawee_bank=drawee_bank,
+        currency=currency, cheque_no=cheque_no,
         value_date=date.fromisoformat(value_date) if value_date else None,
-        raw_payload=f'{{"test":true,"n":{_counter}}}')
+        raw_payload="{}")
+
+
+def receipt(rid, amount, *, account="1001001001", status="REMITTED", mode="CASH",
+            receipt_date="2026-12-09", maturity=None, cheque_no=None, number=None, account_id=10):
+    return Receipt(cash_receipt_id=rid, receipt_number=number or f"R{rid}",
+                   amount=Decimal(amount), payment_mode=mode,
+                   receipt_date=date.fromisoformat(receipt_date),
+                   maturity_date=date.fromisoformat(maturity) if maturity else None,
+                   cheque_no=cheque_no, bank_account_num=account, bank_account_id=account_id,
+                   status=status, sfdc_id=f"SF{rid}")
