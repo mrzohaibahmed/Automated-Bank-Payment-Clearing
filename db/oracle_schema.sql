@@ -13,6 +13,7 @@
 --
 -- Needs Oracle 12.1.0.2 or later (identity columns, IS JSON).
 -- Money: NUMBER(14,2) rupees; the matcher only ever passes Decimal values.
+-- Times: TIMESTAMP in UTC (the pages show Pakistan time).
 -- =====================================================================
 
 -- ---------------------------------------------------------------------
@@ -33,7 +34,7 @@ CREATE TABLE bank_txns (
     txn_time      VARCHAR2(40),
     narration     VARCHAR2(400),
     raw_payload   CLOB           NOT NULL,
-    received_at   TIMESTAMP WITH TIME ZONE NOT NULL,
+    received_at   TIMESTAMP NOT NULL,
     match_status  VARCHAR2(12)   CONSTRAINT bt_match_ck CHECK (match_status IN ('WOULD_CLEAR','CLEARED','REVIEW','IGNORED')),
     match_reason  VARCHAR2(1000),
     source        VARCHAR2(10)   DEFAULT 'WEBHOOK' NOT NULL CONSTRAINT bt_source_ck CHECK (source IN ('WEBHOOK','STATEMENT')),
@@ -58,9 +59,10 @@ CREATE TABLE decisions (
     reason_code     VARCHAR2(60)   NOT NULL,
     reason_detail   VARCHAR2(1000),
     candidate_ids   CLOB           DEFAULT '[]' NOT NULL CONSTRAINT dec_cands_json_ck CHECK (candidate_ids IS JSON),
+    decided_by      VARCHAR2(40)   DEFAULT 'AUTO' NOT NULL,   -- AUTO, or the user who cleared manually
     ebs_status_before VARCHAR2(30),               -- write mode: re-read from EBS around the clear
     ebs_status_after  VARCHAR2(30),
-    decided_at      TIMESTAMP WITH TIME ZONE NOT NULL,
+    decided_at      TIMESTAMP NOT NULL,
     CONSTRAINT dec_txn_fk FOREIGN KEY (bank, txn_id) REFERENCES bank_txns (bank, txn_id),
     CONSTRAINT dec_clear_ck CHECK (outcome = 'REVIEW' OR cash_receipt_id IS NOT NULL),
     CONSTRAINT dec_cleared_ck CHECK (outcome <> 'CLEARED'
@@ -90,8 +92,8 @@ CREATE TABLE review_queue (
     candidate_ids    CLOB           DEFAULT '[]' NOT NULL CONSTRAINT rq_cands_json_ck CHECK (candidate_ids IS JSON),
     cash_receipt_id  NUMBER,                       -- the EBS receipt concerned, if known
     status           VARCHAR2(8)    DEFAULT 'OPEN' NOT NULL CONSTRAINT rq_status_ck CHECK (status IN ('OPEN','RESOLVED')),
-    created_at       TIMESTAMP WITH TIME ZONE NOT NULL,
-    resolved_at      TIMESTAMP WITH TIME ZONE,
+    created_at       TIMESTAMP NOT NULL,
+    resolved_at      TIMESTAMP,
     resolved_by      VARCHAR2(40),
     resolved_cash_receipt_id NUMBER,
     resolution       VARCHAR2(30)   CONSTRAINT rq_resolution_ck CHECK (resolution IN
@@ -114,13 +116,13 @@ CREATE INDEX rq_open_ix ON review_queue (status, priority, created_at)
 -- ---------------------------------------------------------------------
 CREATE TABLE audit_log (
     audit_id     NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    event_time   TIMESTAMP WITH TIME ZONE NOT NULL,
+    event_time   TIMESTAMP NOT NULL,
     actor        VARCHAR2(40)   NOT NULL,
     action       VARCHAR2(30)   NOT NULL CONSTRAINT audit_action_ck CHECK (action IN
         ('RECEIVED','DUPLICATE','CLEARED','WOULD_CLEAR','REVIEW','IGNORED','REJECTED',
          'REVERSED','MANUAL_CLEAR','MANUAL_REJECT','REVERSAL_HANDLED',
          'RECORD_REVERSED','DIFFERENCE_EXPLAINED','RECON_IMPORTED','RECON_DIFFERENCE',
-         'LOGIN','LOGIN_FAILED','LOGOUT','PASSWORD_CHANGED')),
+         'LOGIN','LOGIN_FAILED','LOGOUT','PASSWORD_CHANGED','USER_CREATED')),
     bank         VARCHAR2(20),
     txn_id       VARCHAR2(100),
     cash_receipt_id NUMBER,
@@ -143,4 +145,72 @@ BEFORE UPDATE OR DELETE ON audit_log
 BEGIN
     RAISE_APPLICATION_ERROR(-20001, 'AUDIT_LOG is append-only');
 END;
+/
+
+-- ---------------------------------------------------------------------
+-- USERS and SESSIONS for the finance review page
+-- ---------------------------------------------------------------------
+CREATE TABLE users (
+    username       VARCHAR2(40)   PRIMARY KEY
+                   CONSTRAINT users_name_ck CHECK (REGEXP_LIKE(username, '^[a-z][a-z0-9._-]*$')),
+    full_name      VARCHAR2(100)  NOT NULL,
+    password_hash  VARCHAR2(200)  NOT NULL CONSTRAINT users_hash_ck CHECK (password_hash LIKE 'scrypt$%'),
+    role           VARCHAR2(10)   NOT NULL CONSTRAINT users_role_ck CHECK (role IN ('VIEWER','APPROVER')),
+    active         NUMBER(1)      DEFAULT 1 NOT NULL CONSTRAINT users_active_ck CHECK (active IN (0,1)),
+    -- 1 = temporary password: the user must choose a new one before using any page
+    must_change_password NUMBER(1) DEFAULT 0 NOT NULL CONSTRAINT users_mcp_ck CHECK (must_change_password IN (0,1)),
+    created_at     TIMESTAMP      NOT NULL
+)
+/
+
+CREATE TABLE sessions (
+    token_hash   VARCHAR2(64)   PRIMARY KEY,        -- SHA-256 of the cookie value; the cookie is not stored
+    username     VARCHAR2(40)   NOT NULL REFERENCES users (username),
+    csrf_token   VARCHAR2(100)  NOT NULL,
+    created_at   TIMESTAMP      NOT NULL,
+    expires_at   TIMESTAMP      NOT NULL
+)
+/
+
+-- ---------------------------------------------------------------------
+-- RECONCILIATION: one run per imported bank statement (one account, one day)
+-- ---------------------------------------------------------------------
+CREATE TABLE recon_runs (
+    run_id          NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    bank            VARCHAR2(10)   NOT NULL CONSTRAINT rr_bank_ck CHECK (bank IN ('ABL','UBL','HBL','JS','MEEZAN','BOK')),
+    account_no      VARCHAR2(40)   NOT NULL,
+    account_type    VARCHAR2(3)    NOT NULL CONSTRAINT rr_type_ck CHECK (account_type IN ('CD','PLS')),
+    statement_date  DATE           NOT NULL,
+    file_name       VARCHAR2(255)  NOT NULL,
+    file_sha256     VARCHAR2(64)   NOT NULL,
+    imported_at     TIMESTAMP      NOT NULL,
+    imported_by     VARCHAR2(40)   NOT NULL,
+    lines_n         NUMBER         NOT NULL,
+    credits_n       NUMBER         NOT NULL,
+    credits_total   NUMBER(16,2)   NOT NULL CONSTRAINT rr_total_ck CHECK (credits_total >= 0),
+    matched_n       NUMBER         NOT NULL,
+    differences_n   NUMBER         NOT NULL
+)
+/
+
+CREATE INDEX recon_runs_day_ix ON recon_runs (statement_date, bank, account_no)
+/
+
+CREATE TABLE recon_lines (
+    line_id       NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    run_id        NUMBER         NOT NULL REFERENCES recon_runs (run_id),
+    line_no       NUMBER,                       -- NULL for a webhook txn missing from the statement
+    txn_ref       VARCHAR2(100)  NOT NULL,
+    value_date    DATE,
+    line_type     VARCHAR2(20)   NOT NULL CONSTRAINT rl_type_ck CHECK (line_type IN ('CREDIT','CHEQUE_RETURNED','OTHER_DEBIT')),
+    amount        NUMBER(14,2)   NOT NULL CONSTRAINT rl_amount_ck CHECK (amount > 0),
+    cheque_no     VARCHAR2(40),
+    description   VARCHAR2(400),
+    result        VARCHAR2(20)   NOT NULL CONSTRAINT rl_result_ck CHECK (result IN
+                      ('MATCHED','MISSING_WEBHOOK','NOT_IN_STATEMENT','AMOUNT_MISMATCH','DETAIL_MISMATCH','NOT_CHECKED')),
+    detail        VARCHAR2(1000)
+)
+/
+
+CREATE INDEX recon_lines_run_ix ON recon_lines (run_id)
 /
