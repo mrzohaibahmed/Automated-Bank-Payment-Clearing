@@ -45,6 +45,12 @@
       "enabled": true
     },
     {
+      "key": "BANK_SECRET_MCB",
+      "value": "",
+      "type": "secret",
+      "enabled": true
+    },
+    {
       "key": "BANK_SECRET_UBL",
       "value": "",
       "type": "secret",

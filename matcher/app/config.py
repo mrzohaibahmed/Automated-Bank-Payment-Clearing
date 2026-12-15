@@ -11,7 +11,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 ENV_FILE = REPO_ROOT / ".env"
 
 # Path segment in /webhooks/{bank} -> bank code used everywhere else
-BANK_SLUGS = {"abl": "ABL", "ubl": "UBL", "hbl": "HBL", "js": "JS", "meezan": "MEEZAN", "bok": "BOK"}
+BANK_SLUGS = {"abl": "ABL", "mcb": "MCB", "ubl": "UBL", "hbl": "HBL", "js": "JS", "meezan": "MEEZAN", "bok": "BOK"}
 
 TIMESTAMP_TOLERANCE_SECONDS = 300      # X-Timestamp older (or newer) than 5 minutes is rejected
 MAX_BODY_BYTES = 64 * 1024
@@ -32,6 +32,35 @@ def load_env_file(path: Path = ENV_FILE) -> None:
 
 class ConfigError(ValueError):
     """A setting in .env is missing or not valid."""
+
+
+def bank_accounts() -> dict[tuple[str, str], int]:
+    """BANK_ACCOUNTS: the company's collection accounts, (bank, account digits) -> the EBS
+    REMIT_BANK_ACCT_USE_ID. Written as BANK:ACCOUNT_NUMBER:USE_ID, comma separated, e.g.
+    BANK_ACCOUNTS=ABL:0123456789:11268,MCB:0987654321:11272
+    """
+    raw = os.environ.get("BANK_ACCOUNTS", "").strip()
+    if not raw:
+        raise ConfigError("BANK_ACCOUNTS is empty in .env: list the company accounts as "
+                          "BANK:ACCOUNT_NUMBER:REMIT_BANK_ACCT_USE_ID, comma separated")
+    out: dict[tuple[str, str], int] = {}
+    for item in raw.split(","):
+        parts = [p.strip() for p in item.strip().split(":")]
+        if len(parts) != 3:
+            raise ConfigError(f"BANK_ACCOUNTS: {item.strip()!r} is not BANK:ACCOUNT_NUMBER:USE_ID")
+        bank, acct, use_id = parts[0].upper(), "".join(ch for ch in parts[1] if ch.isdigit()), parts[2]
+        if bank not in BANK_SLUGS.values():
+            raise ConfigError(f"BANK_ACCOUNTS: unknown bank {parts[0]!r}")
+        if not acct:
+            raise ConfigError(f"BANK_ACCOUNTS: {item.strip()!r} has no account number")
+        if not use_id.isdigit():
+            raise ConfigError(f"BANK_ACCOUNTS: use id {use_id!r} must be a number")
+        if (bank, acct) in out:
+            raise ConfigError(f"BANK_ACCOUNTS: {bank} {acct} is listed twice")
+        if int(use_id) in out.values():
+            raise ConfigError(f"BANK_ACCOUNTS: use id {use_id} is given to two accounts")
+        out[(bank, acct)] = int(use_id)
+    return out
 
 
 def secret_env_name(bank: str) -> str:

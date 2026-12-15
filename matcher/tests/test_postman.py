@@ -21,9 +21,9 @@ needs_node = pytest.mark.skipif(shutil.which("node") is None, reason="Node.js no
 def test_postman_files_hold_no_secrets():
     collection = json.loads(COLLECTION.read_text(encoding="utf-8"))
     environment = json.loads(ENVIRONMENT.read_text(encoding="utf-8"))
-    assert len(collection["item"]) == 6
+    assert len(collection["item"]) == 7
     secrets = [v for v in environment["values"] if v["key"].startswith("BANK_SECRET_")]
-    assert len(secrets) == 6 and all(v["value"] == "" and v["type"] == "secret" for v in secrets)
+    assert len(secrets) == 7 and all(v["value"] == "" and v["type"] == "secret" for v in secrets)
     assert "BANK_SECRET_" not in json.dumps(collection["item"])
 
 
@@ -93,7 +93,7 @@ def test_every_request_is_signed_and_read_correctly(client, bank_secrets, seen, 
         t = seen[-1]
         assert (t.account_no, t.account_type, t.amount, t.cheque_no, t.value_date) == \
                ("0123456789", "PLS", Decimal("1234567.89"), cheque or None, date(2026, 12, 9)), item["name"]
-    assert len({t.bank for t in seen}) == 6
+    assert len({t.bank for t in seen}) == 7
 
     got = _run_pre_request(collection["item"][0], env, script)
     r = client.post("/webhooks/abl", content=got["body"].replace("1234567.89", "1234568.89").encode(),
@@ -105,7 +105,7 @@ def test_every_request_is_signed_and_read_correctly(client, bank_secrets, seen, 
 def test_script_stops_without_the_secret_or_the_payment_values():
     collection = json.loads(COLLECTION.read_text(encoding="utf-8"))
     script = "\n".join(collection["event"][0]["script"]["exec"])
-    assert "Set BANK_SECRET_UBL" in _run_pre_request(collection["item"][1], {}, script)["error"]
+    assert "Set BANK_SECRET_UBL" in _run_pre_request(collection["item"][2], {}, script)["error"]
     env = {"BANK_SECRET_UBL": "x" * 64, "account_no": "1", "account_type": "CD", "amount": "750,000.00",
            "value_date": "2026-12-09"}
-    assert "Set amount" in _run_pre_request(collection["item"][1], env, script)["error"]
+    assert "Set amount" in _run_pre_request(collection["item"][2], env, script)["error"]

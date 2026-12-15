@@ -5,6 +5,7 @@ never from the payload. JSON decimals are parsed as Decimal, never float.
 
 Formats (fictional, but shaped like real bank APIs):
   ABL     flat camelCase; amount "750000.00"; date YYYY-MM-DD; type CREDIT / CHQ_RETURN
+  MCB     PascalCase; amount "750000.00"; date DD/MM/YYYY; TxnCategory CLEARING/CASH_DEPOSIT/RETURN
   UBL     nested snake_case; amount in integer paisa; date YYYYMMDD; type CR / RET
   HBL     UPPER_CASE keys; amount "750,000.00"; date DD-MM-YYYY; TXN_CODE CLG/CSH/RTN
   JS      event envelope {event, event_id, data{...}}; product CURRENT_DEPOSIT / PLS_SAVINGS
@@ -106,6 +107,30 @@ def parse_abl(d: dict, raw: str) -> BankTxn:
         value_date=_date(_str(d, "valueDate"), "%Y-%m-%d", "valueDate"),
         txn_time=_str(d, "postedAt", required=False),
         narration=_str(d, "narration", required=False))
+
+
+# ---------------------------------------------------------------- MCB
+# Format to be confirmed with MCB. Example:
+# {"TxnReference":"MCB-1","AccountNo":"0987654321","AccountType":"CURRENT",
+#  "CreditAmount":"750000.00","Currency":"PKR","TxnCategory":"CLEARING",
+#  "InstrumentNo":"10045871","DraweeBank":"HBL","ValueDate":"09/12/2026",
+#  "PostingTime":"2026-12-09T10:15:00+05:00","Narrative":"..."}
+# TxnCategory: CLEARING or CASH_DEPOSIT (credits), RETURN (returned cheque).
+def parse_mcb(d: dict, raw: str) -> BankTxn:
+    return _build(
+        "MCB", raw,
+        txn_id=_str(d, "TxnReference"),
+        account_no=_str(d, "AccountNo"),
+        account_type=_pick(_str(d, "AccountType"), {"CURRENT": "CD", "PLS": "PLS"}, "AccountType"),
+        amount=_amount_str(_str(d, "CreditAmount"), "CreditAmount"),
+        currency=_str(d, "Currency"),
+        txn_type=_pick(_str(d, "TxnCategory"), {"CLEARING": "CREDIT", "CASH_DEPOSIT": "CREDIT",
+                                                "RETURN": "CHEQUE_RETURNED"}, "TxnCategory"),
+        cheque_no=_str(d, "InstrumentNo", required=False),
+        drawee_bank=_str(d, "DraweeBank", required=False),
+        value_date=_date(_str(d, "ValueDate"), "%d/%m/%Y", "ValueDate"),
+        txn_time=_str(d, "PostingTime", required=False),
+        narration=_str(d, "Narrative", required=False))
 
 
 # ---------------------------------------------------------------- UBL
@@ -224,7 +249,7 @@ def parse_bok(d: dict, raw: str) -> BankTxn:
 
 
 ADAPTERS: dict[str, Callable[[dict, str], BankTxn]] = {
-    "ABL": parse_abl, "UBL": parse_ubl, "HBL": parse_hbl,
+    "ABL": parse_abl, "MCB": parse_mcb, "UBL": parse_ubl, "HBL": parse_hbl,
     "JS": parse_js, "MEEZAN": parse_meezan, "BOK": parse_bok,
 }
 

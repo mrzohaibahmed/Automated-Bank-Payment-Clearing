@@ -6,7 +6,7 @@ program's arguments, and what each outcome answers.
 """
 
 import time
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
 
 import pytest
@@ -17,7 +17,8 @@ from app.security import sign
 from conftest import receipt, txn
 
 BASE_ENV = {"ORA_USER": "apc_test", "ORA_PASSWORD": "pw-not-shown", "ORA_DSN": "host:1521/EBSTEST",
-            "ORA_TEST_DB_NAME": "ebstest", "EBS_SCHEMA": "", "EBS_ORG_ID": "", "ALLOW_EBS_WRITE": ""}
+            "ORA_TEST_DB_NAME": "ebstest", "EBS_SCHEMA": "", "EBS_ORG_ID": "", "ALLOW_EBS_WRITE": "",
+            "BANK_ACCOUNTS": "ABL:1001-001-001:11268, MCB:0987654321:11272"}
 WRITE_ENV = {"ALLOW_EBS_WRITE": "true", "EBS_CLEAR_PROGRAM": "ARZCAR_TEST",
              "EBS_CLEAR_ARGS": "Y|N|{bank_account_id}|{clear_date}||{receipt_number}",
              "EBS_USER_ID": "1110", "EBS_RESP_ID": "50559", "EBS_RESP_APPL_ID": "222"}
@@ -39,6 +40,27 @@ def env(monkeypatch):
 def test_settings_defaults_to_shadow_mode_org_82(env):
     s = db.settings()
     assert (s.org_id, s.ebs_schema, s.allow_write, s.clear, s.test_db_name) == (82, "APPS", False, None, "EBSTEST")
+
+
+def test_bank_accounts_map_account_numbers_to_use_ids(env):
+    s = db.settings()
+    assert s.accounts == {("ABL", "1001001001"): 11268, ("MCB", "0987654321"): 11272}
+    assert s.use_id("ABL", "1001 001 001") == 11268
+    assert s.use_id("UBL", "1001001001") is None        # same number, other bank: not ours
+
+
+@pytest.mark.parametrize("value, message", [
+    ("", "BANK_ACCOUNTS is empty"),
+    ("ABL:123", "not BANK:ACCOUNT_NUMBER:USE_ID"),
+    ("XYZ:123:1", "unknown bank"),
+    ("ABL:123:abc", "must be a number"),
+    ("ABL:123:1,ABL:1-2-3:2", "listed twice"),
+    ("ABL:123:1,HBL:456:1", "given to two accounts"),
+])
+def test_bad_bank_accounts_are_refused(env, value, message):
+    env(BANK_ACCOUNTS=value)
+    with pytest.raises(ConfigError, match=message):
+        db.settings()
 
 
 def test_missing_settings_are_named(env, monkeypatch):
@@ -83,9 +105,12 @@ def test_unknown_placeholder_is_refused(env):
 def test_program_arguments_are_filled_in(env):
     env(**WRITE_ENV)
     s = db.settings()
-    r = receipt(77, "100.00", number="RCPT-77", account_id=4321)
+    r = receipt(77, "100.00", number="RCPT-77", account_id=4321, deposit_date="2026-12-08")
     args = db.program_arguments(s.clear.args, s, r, txn("1001001001", "100.00", "2026-12-10"))
     assert args == ["Y", "N", "4321", "2026/12/10 00:00:00", None, "RCPT-77"]
+    more = db.program_arguments(("{remit_bank_acct_use_id}", "{deposit_date}", "{gl_date}"), s, r,
+                                txn("1001001001", "100.00", "2026-12-10"))
+    assert more == ["11268", "2026/12/08 00:00:00", "2026/12/10 00:00:00"]   # clear/GL date = value date
 
 
 # ------------------------------------------------------------ TEST database only
@@ -146,6 +171,17 @@ def test_start_accepts_the_test_database_or_its_container(env, monkeypatch):
         db.stop()
 
 
+def test_the_server_refuses_to_start_without_bank_accounts(env, monkeypatch, bank_secrets):
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+    env(BANK_ACCOUNTS="")
+    monkeypatch.setattr(db, "_open", lambda s: StubPool(("EBSTEST", "EBSTEST")))
+    with pytest.raises(ConfigError, match="BANK_ACCOUNTS"):
+        with TestClient(app):
+            pass
+
+
 def test_the_server_refuses_to_start_when_not_test(env, monkeypatch, bank_secrets):
     from fastapi.testclient import TestClient
 
@@ -161,7 +197,7 @@ class Flow:
     """Stand-ins for the Oracle calls the webhook makes."""
 
     def __init__(self, monkeypatch, settings, receipts):
-        self.cleared = []
+        self.cleared, self.read = [], []
         from contextlib import contextmanager
 
         @contextmanager
@@ -169,7 +205,10 @@ class Flow:
             yield "conn"
         monkeypatch.setattr(db, "current_settings", lambda: settings)
         monkeypatch.setattr(db, "connection", connection)
-        monkeypatch.setattr(db, "receipts_for", lambda conn, s, acct, amount: receipts)
+        def read(conn, s, use_id, amount):
+            self.read.append((use_id, amount))
+            return receipts
+        monkeypatch.setattr(db, "receipts_for", read)
 
         def clear(conn, s, r, t):
             self.cleared.append(r.cash_receipt_id)
@@ -192,7 +231,26 @@ def test_shadow_mode_answers_would_clear_and_changes_nothing(env, monkeypatch, c
     f = Flow(monkeypatch, db.settings(), [receipt(1, "100.00")])
     r = post(client, bank_secrets).json()
     assert (r["status"], r["mode"], r["receipt"]["cash_receipt_id"]) == ("would_clear", "SHADOW", 1)
-    assert f.cleared == []
+    assert f.cleared == [] and f.read == [(11268, Decimal("100.00"))]
+    assert r["remit_bank_acct_use_id"] == 11268
+
+
+def test_account_not_in_bank_accounts_reads_nothing(env, monkeypatch, client, bank_secrets):
+    env(**WRITE_ENV)
+    f = Flow(monkeypatch, db.settings(), [receipt(1, "100.00")])
+    r = post(client, bank_secrets, ABL_BODY.replace(b"1001001001", b"5555555555")).json()
+    assert r["status"] == "no_match" and f.read == [] and f.cleared == []
+
+
+def test_returned_cheque_is_reversal_needed_and_nothing_is_changed(env, monkeypatch, client,
+                                                                   bank_secrets):
+    env(**WRITE_ENV)
+    f = Flow(monkeypatch, db.settings(),
+             [receipt(1, "100.00", mode="CHEQUE", cheque_no="77", status="CLEARED")])
+    body = ABL_BODY.replace(b'"CREDIT"', b'"CHQ_RETURN"').replace(b'"PKR",', b'"PKR","chequeNo":"77",')
+    r = post(client, bank_secrets, body).json()
+    assert r["status"] == "reversal_needed" and f.cleared == []
+    assert [c["cash_receipt_id"] for c in r["candidates"]] == [1]
 
 
 def test_write_mode_clears_and_returns_before_after(env, monkeypatch, client, bank_secrets):
@@ -259,7 +317,8 @@ def test_every_decision_is_logged_to_the_console(env, monkeypatch, client, bank_
 # ------------------------------------------------------------ reading receipts
 def row(**over):
     base = {"cash_receipt_id": Decimal(5), "receipt_number": "R5", "amount": Decimal("100.00"),
-            "receipt_date": date(2026, 12, 9), "maturity_date": None, "cheque_no": None,
+            "receipt_date": date(2026, 12, 9), "deposit_date": datetime(2026, 12, 10),
+            "remit_bank_acct_use_id": Decimal(11268), "cheque_no": None,
             "mode_of_receipt": None, "comments": "x [SFDC: a0B5g00000XyZ ] y",
             "bank_account_num": "1001-001-001", "bank_account_id": Decimal(10), "status": "REMITTED"}
     return {**base, **over}
@@ -267,8 +326,12 @@ def row(**over):
 
 def test_receipt_row_is_converted():
     r = db.receipt_from_row(row())
-    assert (r.cash_receipt_id, r.sfdc_id, r.bank_account_num, r.payment_mode) == \
-           (5, "a0B5g00000XyZ", "1001001001", "CASH")
+    assert (r.cash_receipt_id, r.sfdc_id, r.remit_bank_acct_use_id, r.deposit_date, r.payment_mode) == \
+           (5, "a0B5g00000XyZ", 11268, date(2026, 12, 10), "CASH")
+
+
+def test_sfdc_id_is_optional():
+    assert db.receipt_from_row(row(comments=None)).sfdc_id is None
 
 
 def test_online_cash_deposit_is_cash_even_with_a_cheque_number():
@@ -276,10 +339,15 @@ def test_online_cash_deposit_is_cash_even_with_a_cheque_number():
     assert r.payment_mode == "CASH" and r.cheque_no is None
 
 
-def test_cheque_without_maturity_date_is_refused():
+def test_cheque_needs_no_maturity_date():
+    r = db.receipt_from_row(row(cheque_no="12"))
+    assert (r.payment_mode, r.cheque_no) == ("CHEQUE", "12")
+
+
+def test_receipt_without_deposit_date_is_refused():
     from app.models import SourceDataError
-    with pytest.raises(SourceDataError, match="maturity"):
-        db.receipt_from_row(row(cheque_no="12"))
+    with pytest.raises(SourceDataError, match="deposit_date"):
+        db.receipt_from_row(row(deposit_date=None))
 
 
 def test_float_amount_is_refused():

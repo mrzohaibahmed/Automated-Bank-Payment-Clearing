@@ -6,7 +6,7 @@ from decimal import Decimal
 
 from .money import to_decimal
 
-BANKS = frozenset({"ABL", "UBL", "HBL", "JS", "MEEZAN", "BOK"})
+BANKS = frozenset({"ABL", "MCB", "UBL", "HBL", "JS", "MEEZAN", "BOK"})
 ACCOUNT_TYPES = frozenset({"CD", "PLS"})
 TXN_TYPES = frozenset({"CREDIT", "CHEQUE_RETURNED"})
 
@@ -62,12 +62,12 @@ class Receipt:
     amount: Decimal
     payment_mode: str                 # CHEQUE or CASH (worked out from ATTRIBUTE7/ATTRIBUTE8)
     receipt_date: date
-    maturity_date: date | None        # PMT payment schedule due date
+    deposit_date: date                # DEPOSIT_DATE: the date rule's base (no maturity date exists)
     cheque_no: str | None             # ATTRIBUTE7
-    bank_account_num: str             # digits only
+    remit_bank_acct_use_id: int       # the company bank account, as EBS keys it
     bank_account_id: int
     status: str                       # REMITTED or CLEARED
-    sfdc_id: str | None = None        # [SFDC:...] in COMMENTS
+    sfdc_id: str | None = None        # [SFDC:...] in COMMENTS; optional (on ~0.2% of receipts)
 
     def brief(self) -> dict:
         """For the webhook response."""
@@ -75,7 +75,8 @@ class Receipt:
                 "sfdc_id": self.sfdc_id, "amount": str(self.amount), "status": self.status,
                 "payment_mode": self.payment_mode, "cheque_no": self.cheque_no,
                 "receipt_date": self.receipt_date.isoformat(),
-                "maturity_date": self.maturity_date.isoformat() if self.maturity_date else None}
+                "deposit_date": self.deposit_date.isoformat(),
+                "remit_bank_acct_use_id": self.remit_bank_acct_use_id}
 
 
 @dataclass(frozen=True)
@@ -86,7 +87,7 @@ class Verdict:
             duplicate    only already-CLEARED receipts survive: this payment was cleared before
             ambiguous    two or more survive (or REMITTED and CLEARED together)
             no_match     none survives, or the transaction can't be matched (reason says why)
-            returned_cheque  a returned cheque: never clears anything
+            reversal_needed  a returned cheque: never cleared or reversed here; finance reverses in EBS
     """
 
     status: str

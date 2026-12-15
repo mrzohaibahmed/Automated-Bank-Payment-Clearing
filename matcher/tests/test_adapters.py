@@ -19,6 +19,10 @@ SAMPLES = {
             '"currency":"PKR","type":"CREDIT","chequeNo":"10045871","draweeBank":"MCB",'
             '"valueDate":"2026-12-09","postedAt":"2026-12-09T10:15:00+05:00","narration":"chq"}',
             "1001001001"),
+    "MCB": ('{"TxnReference":"T-1","AccountNo":"0987654321","AccountType":"CURRENT",'
+            '"CreditAmount":"750000.10","Currency":"PKR","TxnCategory":"CLEARING",'
+            '"InstrumentNo":"10045871","DraweeBank":"MCB","ValueDate":"09/12/2026","Narrative":"chq"}',
+            "0987654321"),
     "UBL": ('{"transaction":{"id":"T-1","type":"CR","amount_paisa":75000010,"currency":"PKR",'
             '"value_date":"20261209"},"account":{"number":"2002002001","category":"CURRENT"},'
             '"instrument":{"kind":"CHEQUE","number":"10045871","drawee":"MCB"},"remarks":"chq"}',
@@ -57,6 +61,8 @@ def test_adapter_parses_its_banks_credit_format(bank):
 RETURNS = {
     "ABL": '{"txnRef":"R-1","accountNumber":"1","accountType":"PLS","amount":"5.00","currency":"PKR",'
            '"type":"CHQ_RETURN","chequeNo":"9","valueDate":"2026-12-09"}',
+    "MCB": '{"TxnReference":"R-1","AccountNo":"1","AccountType":"PLS","CreditAmount":"5.00",'
+           '"Currency":"PKR","TxnCategory":"RETURN","InstrumentNo":"9","ValueDate":"09/12/2026"}',
     "UBL": '{"transaction":{"id":"R-1","type":"RET","amount_paisa":500,"currency":"PKR",'
            '"value_date":"20261209"},"account":{"number":"1","category":"PLS_SAVING"},'
            '"instrument":{"number":"9"}}',

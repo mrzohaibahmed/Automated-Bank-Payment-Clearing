@@ -8,13 +8,15 @@ Order of checks (nothing is read from Oracle until all pass):
   4. payload understood by that bank's adapter       -> else 400
 Every rejection is logged to the console and never reaches matching.
 
-Then: read the REMITTED and CLEARED receipts on that account with exactly that amount
-from Oracle EBS TEST, apply the matching rules, and answer 200 with one of:
+Then: find the account's REMIT_BANK_ACCT_USE_ID in BANK_ACCOUNTS, read the REMITTED and
+CLEARED receipts on it with exactly that amount from Oracle EBS TEST, apply the
+matching rules, and answer 200 with one of:
   would_clear      exactly one REMITTED receipt matches (shadow mode: nothing changed)
   cleared          write mode: the clearing program ran and the receipt is now CLEARED
   clear_failed     write mode: the program could not run or the receipt is not CLEARED
   duplicate        the matching receipt is already CLEARED
-  no_match / ambiguous / returned_cheque / source_data_problem: nothing changed
+  reversal_needed  a returned cheque: never reversed here; candidates listed for finance
+  no_match / ambiguous / source_data_problem: nothing changed
 Oracle unreachable -> 503, so the bank retries later.
 Nothing is stored anywhere: every request and decision is logged to the console only.
 """
@@ -54,14 +56,15 @@ def decide(txn: BankTxn) -> dict[str, Any]:
                            "amount": str(txn.amount), "account_no": txn.account_no,
                            "value_date": txn.value_date.isoformat() if txn.value_date else None,
                            "mode": "WRITE" if s.allow_write else "SHADOW"}
+    use_id = s.use_id(txn.bank, txn.account_no)
+    out["remit_bank_acct_use_id"] = use_id
     with db.connection() as conn:
         try:
-            receipts = ([] if txn.txn_type == "CHEQUE_RETURNED"
-                        else db.receipts_for(conn, s, txn.account_no, txn.amount))
+            receipts = [] if use_id is None else db.receipts_for(conn, s, use_id, txn.amount)
         except SourceDataError as exc:
             return {**out, "status": "source_data_problem",
                     "reason": f"EBS receipts could not be read safely, so nothing was decided: {exc}"}
-        v = match(txn, receipts)
+        v = match(txn, receipts, use_id)
         out.update(status=v.status, reason=v.reason,
                    candidates=[r.brief() for r in v.candidates],
                    trace=[{"step": name, "remaining": list(ids)} for name, ids in v.trace])

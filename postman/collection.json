@@ -2,7 +2,7 @@
   "info": {
     "_postman_id": "6f1c2a52-6e4b-4d3c-9a7e-0b5c1d2e3f41",
     "name": "Payment Clearing - bank webhooks",
-    "description": "One signed webhook per bank, against the matcher connected to Oracle EBS TEST. Select the 'Payment Clearing - EBS TEST' environment, put each bank's secret (from .env) in BANK_SECRET_<BANK>, and set account_no, account_type, amount, cheque_no (empty for cash) and value_date to a REMITTED receipt on EBS TEST. The collection's pre-request script puts them in each bank's format, sets a new txn_id, and adds X-Timestamp and X-Signature exactly as the webhook verifies them. Answers: would_clear (shadow mode), cleared / clear_failed (ALLOW_EBS_WRITE=true), duplicate, no_match, ambiguous.",
+    "description": "One signed webhook per bank, against the matcher connected to Oracle EBS TEST. Select the 'Payment Clearing - EBS TEST' environment, put each bank's secret (from .env) in BANK_SECRET_<BANK>, and set account_no, account_type, amount, cheque_no (empty for cash) and value_date to a REMITTED receipt on EBS TEST. The collection's pre-request script puts them in each bank's format, sets a new txn_id, and adds X-Timestamp and X-Signature exactly as the webhook verifies them. Answers: would_clear (shadow mode), cleared / clear_failed (ALLOW_EBS_WRITE=true), duplicate, no_match, ambiguous, reversal_needed (returned cheque). The account must be listed in BANK_ACCOUNTS in .env.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
   },
   "event": [
@@ -15,12 +15,12 @@
           "//   X-Timestamp = Unix time in seconds",
           "//   X-Signature = lowercase hex HMAC-SHA256(secret, X-Timestamp + \".\" + raw body)",
           "// The secret comes from the environment variable BANK_SECRET_<BANK> (same name as in .env).",
-          "const BANKS = {abl: \"ABL\", ubl: \"UBL\", hbl: \"HBL\", js: \"JS\", meezan: \"MEEZAN\", bok: \"BOK\"};",
+          "const BANKS = {abl: \"ABL\", mcb: \"MCB\", ubl: \"UBL\", hbl: \"HBL\", js: \"JS\", meezan: \"MEEZAN\", bok: \"BOK\"};",
           "const path = pm.request.url.path.filter(function (p) { return p; });",
           "const slug = String(path[path.length - 1] || \"\").toLowerCase();",
           "const bank = BANKS[slug];",
           "if (!bank) {",
-          "    throw new Error(\"Unknown bank '\" + slug + \"' in the URL: use /webhooks/abl, ubl, hbl, js, meezan or bok\");",
+          "    throw new Error(\"Unknown bank '\" + slug + \"' in the URL: use /webhooks/abl, mcb, ubl, hbl, js, meezan or bok\");",
           "}",
           "const secretName = \"BANK_SECRET_\" + bank;",
           "const secret = pm.environment.get(secretName);",
@@ -50,7 +50,7 @@
           "const valueDate = need(\"value_date\", /^\\d{4}-\\d{2}-\\d{2}$/, \"2026-12-09\");",
           "const cheque = String(pm.environment.get(\"cheque_no\") || \"\").trim();   // empty = cash",
           "const [y, m, d] = valueDate.split(\"-\");",
-          "const TYPES = {ABL: [\"CD\", \"PLS\"], UBL: [\"CURRENT\", \"PLS_SAVING\"], HBL: [\"CD\", \"PLS\"],",
+          "const TYPES = {ABL: [\"CD\", \"PLS\"], MCB: [\"CURRENT\", \"PLS\"], UBL: [\"CURRENT\", \"PLS_SAVING\"], HBL: [\"CD\", \"PLS\"],",
           "               JS: [\"CURRENT_DEPOSIT\", \"PLS_SAVINGS\"], MEEZAN: [\"CACC\", \"SVGS\"], BOK: [\"cd\", \"pls\"]};",
           "pm.variables.set(\"account_no\", account);",
           "pm.variables.set(\"account_type_bank\", TYPES[bank][acctType === \"CD\" ? 0 : 1]);",
@@ -61,6 +61,7 @@
           "pm.variables.set(\"value_date_ubl\", y + m + d);",
           "pm.variables.set(\"value_date_hbl\", d + \"-\" + m + \"-\" + y);",
           "pm.variables.set(\"value_date_bok\", y + \"/\" + m + \"/\" + d);",
+          "pm.variables.set(\"value_date_mcb\", d + \"/\" + m + \"/\" + y);",
           "",
           "// Resolve {{variables}} now and send exactly the text that is signed.",
           "const body = pm.variables.replaceIn(pm.request.body.raw);",
@@ -121,6 +122,38 @@
           ]
         },
         "description": "ABL's own message format, filled from the environment. Nothing here is fixed demo data: set the values of a REMITTED receipt on EBS TEST."
+      }
+    },
+    {
+      "name": "MCB - credit (amount, account, cheque from the environment)",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"TxnReference\": \"{{txn_id}}\",\n  \"AccountNo\": \"{{account_no}}\",\n  \"AccountType\": \"{{account_type_bank}}\",\n  \"CreditAmount\": \"{{amount}}\",\n  \"Currency\": \"PKR\",\n  \"TxnCategory\": \"CLEARING\",\n  \"InstrumentNo\": \"{{cheque_no}}\",\n  \"ValueDate\": \"{{value_date_mcb}}\",\n  \"Narrative\": \"Postman test\"\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        },
+        "url": {
+          "raw": "{{base_url}}/webhooks/mcb",
+          "host": [
+            "{{base_url}}"
+          ],
+          "path": [
+            "webhooks",
+            "mcb"
+          ]
+        },
+        "description": "MCB's own message format, filled from the environment. Nothing here is fixed demo data: set the values of a REMITTED receipt on EBS TEST. MCB's format is still to be confirmed with MCB."
       }
     },
     {

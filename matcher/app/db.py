@@ -2,11 +2,13 @@
 
   * Reads EBS AR cash receipts with one fixed query (AR_CASH_RECEIPTS_ALL + the
     current AR_CASH_RECEIPT_HISTORY_ALL row + CE bank account), org_id 82, PKR,
-    REMITTED or CLEARED, for one bank account and exact amount.
+    REMITTED or CLEARED, for one REMIT_BANK_ACCT_USE_ID and exact amount.
+    BANK_ACCOUNTS in .env maps the banks' account numbers to that use id.
   * Creates, alters and stores nothing of its own in Oracle.
   * Write mode (ALLOW_EBS_WRITE=true): submits the standard "Automatic Clearing for
     Receipts" concurrent program through FND_REQUEST for the matched receipt's bank
-    account and date, waits for it, and re-reads the receipt's status.
+    account and the bank's value date (the clear date), waits for it, and re-reads
+    the receipt's status.
   * TEST only: refuses privileged users (APPS, SYS, ...) and any database whose
     name is not ORA_TEST_DB_NAME. The server checks this when it starts.
 
@@ -26,8 +28,7 @@ from typing import Any
 
 import oracledb
 
-from .config import ConfigError
-from .matching import digits
+from .config import ConfigError, bank_accounts
 from .models import CLEARED, REMITTED, BankTxn, Receipt, SourceDataError
 
 log = logging.getLogger("matcher.oracle")
@@ -38,8 +39,8 @@ PROGRAM_NAME = "Automatic Clearing for Receipts"     # its user-visible name in 
 MAX_ARGS = 100                                        # FND_REQUEST.SUBMIT_REQUEST argument1..100
 
 # Placeholders allowed in EBS_CLEAR_ARGS. Dates are in the EBS canonical form YYYY/MM/DD HH24:MI:SS.
-ARG_PLACEHOLDERS = ("bank_account_id", "bank_account_num", "cash_receipt_id", "receipt_number",
-                    "receipt_date", "maturity_date", "clear_date", "gl_date", "org_id")
+ARG_PLACEHOLDERS = ("remit_bank_acct_use_id", "bank_account_id", "cash_receipt_id", "receipt_number",
+                    "receipt_date", "deposit_date", "clear_date", "gl_date", "org_id")
 
 oracledb.defaults.fetch_decimals = True   # every NUMBER as Decimal: money never passes through a float
 oracledb.defaults.fetch_lobs = False
@@ -72,6 +73,10 @@ class OraSettings:
     org_id: int
     allow_write: bool
     clear: ClearProgram | None     # set only in write mode
+    accounts: dict                 # (bank, account digits) -> REMIT_BANK_ACCT_USE_ID
+
+    def use_id(self, bank: str, account_no: str) -> int | None:
+        return self.accounts.get((bank, "".join(ch for ch in account_no if ch.isdigit())))
 
 
 def _env(name: str) -> str:
@@ -142,7 +147,8 @@ def settings() -> OraSettings:
     write = _allow_write()
     return OraSettings(values["ORA_USER"], values["ORA_PASSWORD"], values["ORA_DSN"],
                        values["ORA_TEST_DB_NAME"].upper(), schema.upper(),
-                       _number("EBS_ORG_ID", "82"), write, _clear_program() if write else None)
+                       _number("EBS_ORG_ID", "82"), write, _clear_program() if write else None,
+                       bank_accounts())
 
 
 # ================================================================ connection
@@ -292,25 +298,23 @@ def receipt_from_row(row: dict[str, Any]) -> Receipt:
         receipt_number=_text(row.get("receipt_number")),
         amount=_money(row.get("amount"), what), payment_mode=mode,
         receipt_date=_day(row.get("receipt_date"), what, "receipt_date", required=True),
-        maturity_date=_day(row.get("maturity_date"), what, "maturity date (PMT due date)",
-                           required=mode == "CHEQUE"),
+        deposit_date=_day(row.get("deposit_date"), what, "deposit_date", required=True),
         cheque_no=_text(row.get("cheque_no")) if mode == "CHEQUE" else None,
-        bank_account_num=digits(_text(row.get("bank_account_num"))),
+        remit_bank_acct_use_id=_int(row.get("remit_bank_acct_use_id"), what,
+                                    "remit_bank_acct_use_id"),
         bank_account_id=_int(row.get("bank_account_id"), what, "bank_account_id"),
-        status=status, sfdc_id=sfdc_id(row.get("comments")))
+        status=status, sfdc_id=sfdc_id(row.get("comments")))     # SFDC id is optional
 
 
 def receipt_sql(s: OraSettings, where: str) -> str:
-    """The receipt query (the Oracle team's join) for the operating unit, with the PMT
-    payment schedule's due date as the maturity date."""
+    """The receipt query (the Oracle team's join) for the operating unit."""
     e = s.ebs_schema
     return (
         "SELECT cr.cash_receipt_id, cr.receipt_number, cr.amount, cr.currency_code, "
-        "cr.receipt_date, cr.attribute7 AS cheque_no, cr.attribute6 AS customer_bank, "
+        "cr.receipt_date, cr.deposit_date, cr.remit_bank_acct_use_id, "
+        "cr.attribute7 AS cheque_no, cr.attribute6 AS customer_bank, "
         "cr.attribute8 AS mode_of_receipt, cr.comments, ba.bank_account_id, ba.bank_account_num, "
-        "ba.bank_account_type, h.status, "
-        f"(SELECT MIN(ps.due_date) FROM {e}.ar_payment_schedules_all ps "
-        " WHERE ps.cash_receipt_id = cr.cash_receipt_id AND ps.class = 'PMT') AS maturity_date "
+        "ba.bank_account_type, h.status "
         f"FROM {e}.ar_cash_receipts_all cr "
         f"JOIN {e}.ar_cash_receipt_history_all h ON h.cash_receipt_id = cr.cash_receipt_id "
         " AND h.current_record_flag = 'Y' "
@@ -319,18 +323,17 @@ def receipt_sql(s: OraSettings, where: str) -> str:
         "WHERE cr.org_id = :org_id AND " + where)
 
 
-def receipts_for(conn, s: OraSettings, account_no: str, amount: Decimal) -> list[Receipt]:
-    """REMITTED and CLEARED PKR receipts on this bank account with exactly this amount.
+def receipts_for(conn, s: OraSettings, use_id: int, amount: Decimal) -> list[Receipt]:
+    """REMITTED and CLEARED PKR receipts on this REMIT_BANK_ACCT_USE_ID with exactly this amount.
 
     Raises SourceDataError if any of them can't be read safely (then nothing is decided).
     """
     sql = receipt_sql(s, "cr.currency_code = :ccy AND h.status IN (:remitted, :cleared) "
-                         "AND cr.amount = :amount "
-                         "AND REGEXP_REPLACE(ba.bank_account_num, '[^0-9]', '') = :account "
+                         "AND cr.amount = :amount AND cr.remit_bank_acct_use_id = :use_id "
                          "ORDER BY cr.cash_receipt_id")
     with conn.cursor() as cur:
         cur.execute(sql, {"org_id": s.org_id, "ccy": CURRENCY, "remitted": REMITTED,
-                          "cleared": CLEARED, "amount": amount, "account": digits(account_no)})
+                          "cleared": CLEARED, "amount": amount, "use_id": use_id})
         rows = _rows(cur)
     return [receipt_from_row(r) for r in rows]
 
@@ -344,20 +347,24 @@ def receipt_status(conn, s: OraSettings, cash_receipt_id: int) -> str | None:
     return row[0] if row else None
 
 
-def remitted_ids_on_account(conn, s: OraSettings, bank_account_id: int) -> set[int]:
+def remitted_ids_on_account(conn, s: OraSettings, use_id: int) -> set[int]:
     """REMITTED receipts on one bank account: to report what else the program cleared."""
-    sql = receipt_sql(s, "h.status = :remitted AND ba.bank_account_id = :baid")
+    sql = receipt_sql(s, "h.status = :remitted AND cr.remit_bank_acct_use_id = :use_id")
     with conn.cursor() as cur:
         cur.execute(f"SELECT cash_receipt_id FROM ({sql})",
-                    {"org_id": s.org_id, "remitted": REMITTED, "baid": bank_account_id})
+                    {"org_id": s.org_id, "remitted": REMITTED, "use_id": use_id})
         return {int(r[0]) for r in cur.fetchall()}
 
 
-def remitted_summary(conn, s: OraSettings) -> tuple[int, Decimal]:
-    sql = receipt_sql(s, "cr.currency_code = :ccy AND h.status = :remitted")
+def remitted_summary(conn, s: OraSettings, use_id: int | None = None) -> tuple[int, Decimal]:
+    """Count and total of REMITTED PKR receipts: all, or on one REMIT_BANK_ACCT_USE_ID."""
+    where = "cr.currency_code = :ccy AND h.status = :remitted"
+    binds: dict[str, Any] = {"org_id": s.org_id, "ccy": CURRENCY, "remitted": REMITTED}
+    if use_id is not None:
+        where += " AND cr.remit_bank_acct_use_id = :use_id"
+        binds["use_id"] = use_id
     with conn.cursor() as cur:
-        cur.execute(f"SELECT COUNT(*), SUM(amount) FROM ({sql})",
-                    {"org_id": s.org_id, "ccy": CURRENCY, "remitted": REMITTED})
+        cur.execute(f"SELECT COUNT(*), SUM(amount) FROM ({receipt_sql(s, where)})", binds)
         n, total = cur.fetchone()
     return int(n), Decimal(total or 0).quantize(Decimal("0.01"))
 
@@ -369,11 +376,12 @@ def _canonical(d: date | None) -> str:
 
 def program_arguments(args: tuple[str, ...], s: OraSettings, r: Receipt, txn: BankTxn) -> list[str | None]:
     """EBS_CLEAR_ARGS with the placeholders filled in for this receipt and bank txn."""
-    values = {"bank_account_id": str(r.bank_account_id), "bank_account_num": r.bank_account_num,
+    values = {"remit_bank_acct_use_id": str(r.remit_bank_acct_use_id),
+              "bank_account_id": str(r.bank_account_id),
               "cash_receipt_id": str(r.cash_receipt_id), "receipt_number": r.receipt_number or "",
-              "receipt_date": _canonical(r.receipt_date), "maturity_date": _canonical(r.maturity_date),
-              "clear_date": _canonical(txn.value_date), "gl_date": _canonical(txn.value_date),
-              "org_id": str(s.org_id)}
+              "receipt_date": _canonical(r.receipt_date), "deposit_date": _canonical(r.deposit_date),
+              "clear_date": _canonical(txn.value_date),        # clear date = the bank's value date
+              "gl_date": _canonical(txn.value_date), "org_id": str(s.org_id)}
     out = [_PLACEHOLDER_RE.sub(lambda m: values[m.group(1)], a) for a in args]
     return [a if a != "" else None for a in out]
 
@@ -382,10 +390,10 @@ _account_locks: dict[int, threading.Lock] = {}
 _account_locks_guard = threading.Lock()
 
 
-def _account_lock(bank_account_id: int) -> threading.Lock:
+def _account_lock(use_id: int) -> threading.Lock:
     """One clearing run per bank account at a time in this server."""
     with _account_locks_guard:
-        return _account_locks.setdefault(bank_account_id, threading.Lock())
+        return _account_locks.setdefault(use_id, threading.Lock())
 
 
 class ClearError(Exception):
@@ -408,7 +416,7 @@ def clear_receipt(conn, s: OraSettings, r: Receipt, txn: BankTxn) -> dict[str, A
     if p is None:
         raise ConfigError("Write mode is off")
     e = s.ebs_schema
-    with _account_lock(r.bank_account_id):
+    with _account_lock(r.remit_bank_acct_use_id):
         before = receipt_status(conn, s, r.cash_receipt_id)
         details: dict[str, Any] = {"cash_receipt_id": r.cash_receipt_id,
                                    "receipt_number": r.receipt_number, "status_before": before}
@@ -416,7 +424,9 @@ def clear_receipt(conn, s: OraSettings, r: Receipt, txn: BankTxn) -> dict[str, A
             details["status_after"] = before
             raise ClearError(f"Receipt {r.cash_receipt_id} is {before}, no longer REMITTED: "
                              "nothing submitted", details)
-        others_before = remitted_ids_on_account(conn, s, r.bank_account_id) - {r.cash_receipt_id}
+        if txn.value_date is None:
+            raise ClearError("The bank sent no value date: no clear date", details)
+        others_before = remitted_ids_on_account(conn, s, r.remit_bank_acct_use_id) - {r.cash_receipt_id}
         args = program_arguments(p.args, s, r, txn)
         binds: dict[str, Any] = {"user_id": p.user_id, "resp_id": p.resp_id,
                                  "resp_appl_id": p.resp_appl_id, "org_id": s.org_id,
@@ -443,8 +453,8 @@ def clear_receipt(conn, s: OraSettings, r: Receipt, txn: BankTxn) -> dict[str, A
                                  details)
             conn.commit()        # the concurrent manager only sees a committed request
             details["request_id"] = request_id
-            log.info("Submitted %s.%s request %s for receipt %s, bank account %s, arguments %s",
-                     p.app, p.program, request_id, r.cash_receipt_id, r.bank_account_id, args)
+            log.info("Submitted %s.%s request %s for receipt %s, use id %s, arguments %s",
+                     p.app, p.program, request_id, r.cash_receipt_id, r.remit_bank_acct_use_id, args)
             out = {k: cur.var(str, 4000) for k in ("phase", "status", "dev_phase", "dev_status", "msg")}
             ok = cur.var(str, 1)
             cur.execute(
@@ -455,7 +465,7 @@ def clear_receipt(conn, s: OraSettings, r: Receipt, txn: BankTxn) -> dict[str, A
                 {"rid": request_id, "max_wait": p.wait_seconds, "ok": ok, **out})
         details.update({k: v.getvalue() for k, v in out.items()})
         details["status_after"] = receipt_status(conn, s, r.cash_receipt_id)
-        others_after = remitted_ids_on_account(conn, s, r.bank_account_id)
+        others_after = remitted_ids_on_account(conn, s, r.remit_bank_acct_use_id)
         details["also_cleared_by_this_run"] = sorted(others_before - others_after)
     if ok.getvalue() != "Y" or details.get("dev_phase") != "COMPLETE":
         raise ClearError(f"Request {request_id} did not complete within {p.wait_seconds}s "

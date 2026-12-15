@@ -45,11 +45,15 @@ def txn(account_no, amount, value_date, *, bank="ABL", txn_id=None, txn_type="CR
         raw_payload="{}")
 
 
-def receipt(rid, amount, *, account="1001001001", status="REMITTED", mode="CASH",
-            receipt_date="2026-12-09", maturity=None, cheque_no=None, number=None, account_id=10):
+USE_ID = 11268          # ABL's REMIT_BANK_ACCT_USE_ID
+
+
+def receipt(rid, amount, *, use_id=USE_ID, status="REMITTED", mode="CASH",
+            receipt_date="2026-12-09", deposit_date=None, cheque_no=None, number=None,
+            account_id=10, sfdc=None):
     return Receipt(cash_receipt_id=rid, receipt_number=number or f"R{rid}",
                    amount=Decimal(amount), payment_mode=mode,
                    receipt_date=date.fromisoformat(receipt_date),
-                   maturity_date=date.fromisoformat(maturity) if maturity else None,
-                   cheque_no=cheque_no, bank_account_num=account, bank_account_id=account_id,
-                   status=status, sfdc_id=f"SF{rid}")
+                   deposit_date=date.fromisoformat(deposit_date or receipt_date),
+                   cheque_no=cheque_no, remit_bank_acct_use_id=use_id, bank_account_id=account_id,
+                   status=status, sfdc_id=sfdc)

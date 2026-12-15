@@ -84,7 +84,7 @@ def test_valid_call_is_accepted(client, bank_secrets, oracle_calls):
 
 
 def test_unknown_bank_is_rejected(client, caplog, oracle_calls, bank_secrets):
-    r = post(client, "mcb", VALID_ABL, bank_secrets["ABL"])
+    r = post(client, "scb", VALID_ABL, bank_secrets["ABL"])
     assert (r.status_code, r.json()["code"]) == (404, "UNKNOWN_BANK")
     assert_rejected_and_not_matched(caplog, oracle_calls, "UNKNOWN_BANK")
 

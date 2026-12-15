@@ -31,6 +31,8 @@ def make_env() -> int:
     lines += ["", "# Oracle EBS TEST only - never production.",
               "ORA_USER=", "ORA_PASSWORD=", "ORA_DSN=", "ORA_TEST_DB_NAME=",
               "EBS_SCHEMA=APPS", "EBS_ORG_ID=82",
+              "# Company accounts: BANK:ACCOUNT_NUMBER:REMIT_BANK_ACCT_USE_ID, comma separated",
+              "BANK_ACCOUNTS=",
               "# true = submit Automatic Clearing for Receipts in EBS TEST; false = shadow mode",
               "ALLOW_EBS_WRITE=false",
               "EBS_CLEAR_APP=AR", "EBS_CLEAR_PROGRAM=", "EBS_CLEAR_ARGS=",
@@ -65,13 +67,18 @@ def check_oracle() -> int:
             print(f"  EBS tables via schema {s.ebs_schema}; org_id {s.org_id}; {db.CURRENCY} only")
             try:
                 n, total = db.remitted_summary(conn, s)
+                per_account = [(bank, acct, uid, *db.remitted_summary(conn, s, uid))
+                               for (bank, acct), uid in s.accounts.items()]
             except Exception as exc:  # noqa: BLE001
                 print(f"  Could not read the EBS receipt tables: {exc}", file=sys.stderr)
                 print("  ORA-00942 usually means a SELECT grant (or synonym) is missing for: "
-                      "AR_CASH_RECEIPTS_ALL, AR_CASH_RECEIPT_HISTORY_ALL, AR_PAYMENT_SCHEDULES_ALL, "
+                      "AR_CASH_RECEIPTS_ALL, AR_CASH_RECEIPT_HISTORY_ALL, "
                       "CE_BANK_ACCT_USES_ALL, CE_BANK_ACCOUNTS.", file=sys.stderr)
                 return 1
         print(f"  REMITTED receipts: {n:,}   total {total:,.2f}")
+        print(f"  On the {len(per_account)} account(s) in BANK_ACCOUNTS:")
+        for bank, acct, uid, an, atotal in per_account:
+            print(f"    {bank:<7}{acct:<22}use id {uid:<8}{an:>7,}{atotal:>20,.2f}")
         if s.allow_write:
             p = s.clear
             print(f"  Mode: WRITE. A unique match submits {p.app}.{p.program} with "
