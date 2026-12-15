@@ -6,10 +6,12 @@ ARP_CASHBOOK.clear's parameters are chosen from ALL_ARGUMENTS, the lock / re-che
 clear / re-read / commit-or-rollback sequence, and what each outcome answers.
 """
 
+import re
 import time
 from contextlib import contextmanager
 from datetime import date, datetime
 from decimal import Decimal
+from pathlib import Path
 
 import pytest
 
@@ -20,12 +22,21 @@ from app.security import sign
 from conftest import receipt
 
 BASE_ENV = {"ORA_USER": "apc_read", "ORA_PASSWORD": "pw-not-shown", "ORA_DSN": "host:1521/EBSTEST",
-            "ORA_TEST_DB_NAME": "ebstest", "EBS_SCHEMA": "", "EBS_ORG_ID": "", "ALLOW_EBS_WRITE": "",
+            "ORA_TEST_DB_NAME": "ebstest", "ORA_TEST_SERVER_HOST": "kccltest", "EBS_SCHEMA": "", "EBS_ORG_ID": "", "ALLOW_EBS_WRITE": "",
             "BANK_ACCOUNTS": "ABL:1001-001-001:11268, MCB:0987654321:11272",
             "ORA_CLEAR_USER": "", "ORA_CLEAR_PASSWORD": "", "EBS_USER_ID": "", "EBS_RESP_ID": "",
-            "EBS_RESP_APPL_ID": ""}
+            "EBS_RESP_APPL_ID": "", "ORA_CLIENT_LIB": ""}
 WRITE_ENV = {"ALLOW_EBS_WRITE": "true", "ORA_CLEAR_USER": "apps", "ORA_CLEAR_PASSWORD": "clear-pw-hidden",
              "EBS_USER_ID": "1110"}
+
+
+@pytest.fixture(autouse=True)
+def no_real_oracle_client(monkeypatch):
+    """No test ever loads the real Instant Client."""
+    loaded = []
+    monkeypatch.setattr(db.oracledb, "init_oracle_client", lambda **k: loaded.append(k["lib_dir"]))
+    monkeypatch.setitem(db._client, "lib", None)
+    return loaded
 
 
 @pytest.fixture
@@ -45,9 +56,32 @@ def test_defaults_shadow_mode_org_82(env):
 
 
 def test_write_mode_needs_the_clearing_credentials_else_shadow(env):
-    env(ALLOW_EBS_WRITE="true", ORA_CLEAR_USER="apps")
+    env(ALLOW_EBS_WRITE="true", ORA_CLEAR_USER="apps", EBS_USER_ID="1110")
     s = db.settings()
-    assert s.mode == "SHADOW" and "ORA_CLEAR_PASSWORD, EBS_USER_ID" in s.shadow_reason
+    assert s.mode == "SHADOW" and "ORA_CLEAR_PASSWORD not set" in s.shadow_reason
+
+
+@pytest.mark.parametrize("user_id, message", [("", "EBS_USER_ID is empty"),
+                                              ("1111", "named person's login")])
+def test_write_mode_refuses_without_the_integration_user(env, monkeypatch, bank_secrets,
+                                                         user_id, message):
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+    env(**{**WRITE_ENV, "EBS_USER_ID": user_id})
+    with pytest.raises(ConfigError, match=message):
+        db.settings()
+    opened = []
+    monkeypatch.setattr(db, "_open", lambda *a: opened.append(a))
+    with pytest.raises(ConfigError, match=message):
+        with TestClient(app):
+            pass
+    assert opened == []                                   # refused before connecting
+
+
+def test_empty_ebs_user_id_is_fine_in_shadow_mode(env):
+    env(ALLOW_EBS_WRITE="false", EBS_USER_ID="")
+    assert db.settings().mode == "SHADOW"
 
 
 def test_write_mode_with_credentials(env):
@@ -70,6 +104,45 @@ def test_missing_settings_are_named(env):
         db.settings()
 
 
+# ================================================================ thin / thick mode
+@pytest.fixture
+def client_dir(tmp_path):
+    (tmp_path / ("oci.dll" if db.os.name == "nt" else "libclntsh.so")).write_bytes(b"")
+    return str(tmp_path)
+
+
+def test_thin_mode_by_default(env, monkeypatch, no_real_oracle_client):
+    pools(monkeypatch)
+    s = db.start()
+    assert s.client_lib == "" and "thin mode" in s.driver and no_real_oracle_client == []
+
+
+def test_ora_client_lib_switches_to_thick_mode_once(env, monkeypatch, client_dir, no_real_oracle_client):
+    env(ORA_CLIENT_LIB=client_dir)
+    pools(monkeypatch)
+    s = db.start()
+    assert "thick mode" in s.driver and client_dir in s.driver
+    db.start()
+    assert no_real_oracle_client == [client_dir]         # loaded once, before connecting
+
+
+def test_ora_client_lib_must_be_an_instant_client_folder(env, tmp_path):
+    env(ORA_CLIENT_LIB=str(tmp_path))
+    with pytest.raises(ConfigError, match="not an Oracle Instant Client folder"):
+        db.settings()
+
+
+def test_another_client_folder_needs_a_restart(env, monkeypatch, client_dir, tmp_path_factory):
+    other = tmp_path_factory.mktemp("other")
+    (other / ("oci.dll" if db.os.name == "nt" else "libclntsh.so")).write_bytes(b"")
+    pools(monkeypatch)
+    env(ORA_CLIENT_LIB=client_dir)
+    db.start()
+    env(ORA_CLIENT_LIB=str(other))
+    with pytest.raises(ConfigError, match="restart"):
+        db.start()
+
+
 @pytest.mark.parametrize("user", ["APPS", "sys", "System"])
 def test_privileged_read_user_is_refused(env, user):
     env(ORA_USER=user)
@@ -79,9 +152,32 @@ def test_privileged_read_user_is_refused(env, user):
 
 def test_bank_accounts_map_account_numbers_to_use_ids(env):
     s = db.settings()
-    assert s.accounts == {("ABL", "1001001001"): 11268, ("MCB", "0987654321"): 11272}
+    assert s.accounts == {("ABL", "1001001001"): 11268, ("MCB", "987654321"): 11272}
     assert s.use_id("ABL", "1001 001 001") == 11268
     assert s.use_id("UBL", "1001001001") is None        # same number, other bank: not ours
+
+
+def test_one_bank_may_have_several_accounts(env):
+    env(BANK_ACCOUNTS="UBL:32802903274:11271, UBL:0112032801049445:10063, ABL:1000-0246750063:11268")
+    s = db.settings()
+    assert s.use_id("UBL", "32802903274") == 11271
+    assert s.use_id("UBL", "0112032801049445") == 10063
+    assert s.use_id("ABL", "1000-0246750063") == 11268
+
+
+@pytest.mark.parametrize("configured, sent", [
+    ("0001895272", "1895272"), ("1895272", "0001895272"), ("0001895272", "0001-895272"),
+    ("0042-79014657-03", "4279014657 03"), ("0042-79014657-03", "000042-79014657-03"),
+])
+def test_leading_zeros_are_ignored_on_both_sides(env, configured, sent):
+    env(BANK_ACCOUNTS=f"JS:{configured}:11273")
+    assert db.settings().use_id("JS", sent) == 11273
+
+
+@pytest.mark.parametrize("sent", ["18952720", "189527", "0000", "", "abc"])
+def test_other_numbers_still_do_not_match(env, sent):
+    env(BANK_ACCOUNTS="JS:0001895272:11273")
+    assert db.settings().use_id("JS", sent) is None
 
 
 @pytest.mark.parametrize("value, message", [
@@ -91,6 +187,9 @@ def test_bank_accounts_map_account_numbers_to_use_ids(env):
     ("ABL:123:abc", "must be a number"),
     ("ABL:123:1,ABL:1-2-3:2", "listed twice"),
     ("ABL:123:1,HBL:456:1", "given to two accounts"),
+    ("JS:0001895272:11273,JS:1895272:11274", "listed twice"),
+    ("HBL:0042-79014657-03:1,HBL:4279014657-03:2", "listed twice"),
+    ("ABL:0000:11268", "has no account number"),
 ])
 def test_bad_bank_accounts_are_refused(env, value, message):
     env(BANK_ACCOUNTS=value)
@@ -177,7 +276,7 @@ class Cur:
         c, binds = self.conn, binds or {}
         c.sql.append(sql)
         if "sys_context" in sql:
-            self._rows = [c.names]
+            self._rows = [tuple(c.names) + (c.host,)]
         elif "all_arguments" in sql:
             self._result(["overload", "position", "argument_name", "in_out", "data_type", "defaulted"],
                          [tuple(a.values()) for a in c.args])
@@ -193,8 +292,14 @@ class Cur:
                 raise db.oracledb.DatabaseError("ORA-20000: AR error")
             c.status = c.status_after_call
             binds["o_p_crh_id"].value = Decimal(555)
-        elif "SELECT status FROM" in sql:
-            self._rows = [(c.status,)]
+        elif "ar_cash_receipt_history_all WHERE" in sql:
+            self._result(["cash_receipt_history_id", "status"],
+                         [(Decimal(c.crh_id), c.status)] * c.current_rows)
+        elif "ar_distributions_all" in sql:
+            assert binds["crh_id"] == c.crh_id and binds["org_id"] == 82
+            self._result(["source_type", "amount_dr", "amount_cr"],
+                         c.dists if c.dists is not None else
+                         [("CASH", c.amount, None), ("REMITTANCE", None, c.amount)])
         else:
             raise AssertionError(sql)
 
@@ -206,9 +311,11 @@ class Cur:
 
 
 class Conn:
-    def __init__(self, names=("EBSTEST", "EBSTEST"), args=REAL_LIKE, status="REMITTED",
-                 amount=Decimal("100.00"), status_after_call="CLEARED"):
-        self.names, self.args, self.status, self.amount = names, args, status, amount
+    def __init__(self, names=("EBSTEST", "EBSTEST"), host="kccltest", args=REAL_LIKE, status="REMITTED",
+                 amount=Decimal("100.00"), status_after_call="CLEARED", crh_id=555, current_rows=1,
+                 dists=None):
+        self.names, self.host, self.args, self.status, self.amount = names, host, args, status, amount
+        self.crh_id, self.current_rows, self.dists = crh_id, current_rows, dists
         self.status_after_call, self.locked, self.fail_call = status_after_call, False, False
         self.sql, self.calls, self.commits, self.rollbacks = [], [], 0, 0
 
@@ -256,6 +363,21 @@ def test_start_refuses_a_database_that_is_not_test(env, monkeypatch):
     assert p["read"].closed
     with pytest.raises(ConfigError, match="not connected"):
         db.current_settings()
+
+
+@pytest.mark.parametrize("host", ["kcclprod", "", None])
+def test_start_refuses_the_right_name_on_another_server(env, monkeypatch, host):
+    """A TEST copy can keep production's database name: the server host must match too."""
+    p = pools(monkeypatch, read=Conn(host=host))
+    with pytest.raises(ConfigError, match="not on the TEST server KCCLTEST"):
+        db.start()
+    assert p["read"].closed
+
+
+def test_test_server_host_is_required(env):
+    env(ORA_TEST_SERVER_HOST="")
+    with pytest.raises(ConfigError, match="ORA_TEST_SERVER_HOST"):
+        db.settings()
 
 
 def test_start_accepts_the_test_database_or_its_container(env, monkeypatch):
@@ -325,8 +447,29 @@ def test_clear_locks_clears_rereads_and_commits(env, monkeypatch):
     call_sql = [s for s in c.sql if s.startswith("BEGIN")][0]
     assert "fnd_global.apps_initialize" in call_sql and "set_policy_context('S', :org_id)" in call_sql
     assert "arp_cashbook.clear(p_cr_id => :i_p_cr_id" in call_sql
-    order = [("FOR UPDATE" in s, s.startswith("BEGIN"), "SELECT status" in s) for s in c.sql[-3:]]
-    assert order == [(True, False, False), (False, True, False), (False, False, True)]
+    steps = ["lock" if "FOR UPDATE" in s else "clear" if s.startswith("BEGIN")
+             else "history" if "ar_cash_receipt_history_all WHERE" in s
+             else "distributions" if "ar_distributions_all" in s else s for s in c.sql[-4:]]
+    assert steps == ["lock", "clear", "history", "distributions"]
+    assert r["cash_receipt_history_id"] == 555
+
+
+def test_our_code_never_writes_to_an_ar_table(env, monkeypatch):
+    """Every row change comes from ARP_CASHBOOK.clear; we only SELECT and call it."""
+    c = write_mode(env, monkeypatch)
+    db.clear_in_ebs(77, date(2026, 12, 10), Decimal("100.00"))
+    for sql in c.sql:
+        if sql.startswith("BEGIN"):
+            body = sql.lower().replace("arp_cashbook.clear", "")
+        else:
+            assert sql.lstrip().upper().startswith("SELECT"), sql
+            body = sql.lower()
+        for word in ("insert ", "update ", "delete ", "merge "):
+            assert word not in body.replace("for update", ""), sql
+    src = Path(db.__file__).read_text(encoding="utf-8").lower()
+    for word in ("insert into", "delete from", "merge into"):
+        assert word not in src
+    assert not re.search(r"update\s+\S*ar_", src)
 
 
 @pytest.mark.parametrize("conn, flag, message, api_called", [
@@ -336,6 +479,12 @@ def test_clear_locks_clears_rereads_and_commits(env, monkeypatch):
     ({}, "locked", "locked by another session", False),
     ({}, "fail_call", "rolled back: ORA-20000", True),
     ({"status_after_call": "REMITTED"}, None, "not CLEARED", True),
+    ({"current_rows": 2}, None, "2 current history row", True),
+    ({"crh_id": 556}, None, "returned history id 555", True),
+    ({"dists": []}, None, "Dr CASH and one Cr REMITTANCE", True),
+    ({"dists": [("CASH", Decimal("100.00"), None)]}, None, "Cr REMITTANCE", True),
+    ({"dists": [("CASH", Decimal("99.00"), None), ("REMITTANCE", None, Decimal("100.00"))]},
+     None, "Dr CASH", True),
 ])
 def test_any_problem_rolls_back_and_changes_nothing(env, monkeypatch, conn, flag, message, api_called):
     c = write_mode(env, monkeypatch, **conn)
@@ -386,10 +535,27 @@ def post(client, secrets, body=ABL_BODY):
 def test_shadow_mode_answers_would_clear_and_changes_nothing(env, monkeypatch, client, bank_secrets):
     f = Flow(monkeypatch, db.settings(), [receipt(1, "100.00", number="R1")])
     r = post(client, bank_secrets).json()
-    assert (r["decision"], r["mode"], r["cash_receipt_id"], r["receipt_number"]) == \
-           ("would_clear", "SHADOW", 1, "R1")
+    assert (r["decision"], r["cash_receipt_id"], r["receipt_number"]) == ("would_clear", 1, "R1")
     assert (r["status_before"], r["status_after"]) == ("REMITTED", "REMITTED")
+    assert "Shadow mode" in r["reason"]
     assert f.cleared == [] and f.read == [(11268, Decimal("100.00"))]
+
+
+def test_the_bank_gets_only_the_public_fields(env, monkeypatch, client, bank_secrets, caplog):
+    """No trace, account, amount or mode in the answer: other receipts' ids stay in the log."""
+    import logging
+    Flow(monkeypatch, db.settings(), [receipt(1, "100.00"), receipt(2, "100.00")])
+    with caplog.at_level(logging.INFO, logger="matcher.webhooks"):
+        r = post(client, bank_secrets).json()
+    assert set(r) == {"decision", "cash_receipt_id", "receipt_number", "status_before", "status_after",
+                      "candidate_ids", "reason", "txn_id"}
+    assert r["decision"] == "ambiguous" and r["txn_id"] == "ABL-1"
+    assert any(m.startswith("TRACE ABL ABL-1") and "[1, 2]" in m for m in caplog.messages)
+
+
+def test_no_api_documentation_pages(client):
+    for path in ("/docs", "/redoc", "/openapi.json"):
+        assert client.get(path).status_code == 404
 
 
 def test_write_mode_clears_with_receipt_amount_and_value_date(env, monkeypatch, client, bank_secrets):

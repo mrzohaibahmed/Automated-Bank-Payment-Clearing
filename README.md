@@ -3,50 +3,53 @@
 A stateless service: a bank sends a signed notification to `POST /webhooks/{bank}`.
 The matcher reads EBS receipts (read-only), applies the matching rules and answers.
 It stores nothing and creates no Oracle objects. Every request and decision is
-logged to the server console.
+logged to the server console and to a daily file `logs/matcher.log` (set `LOG_DIR` to move it,
+`LOG_KEEP_DAYS` for how many days are kept, default 90). No API documentation pages are served.
 
 - **Banks:** `abl`, `mcb`, `ubl`, `hbl`, `js`, `meezan`, `bok`.
   - Each has its own adapter, which produces a normalized txn: txn_id, account_no, Decimal amount, value_date, cheque_no, and type CREDIT / RETURN.
-  - MCB's format is still to be confirmed with MCB.
+  - All seven formats are placeholders until each bank's official API spec arrives.
 - **Checked before Oracle is touched:**
   - known bank;
   - body ≤ 64 KB;
   - `X-Signature` = hex HMAC-SHA256(bank secret, `X-Timestamp + "." + body`);
   - `X-Timestamp` within 5 minutes;
   - payload readable.
-- **Accounts:** `BANK_ACCOUNTS` maps each bank account number to its `REMIT_BANK_ACCT_USE_ID`.
+- **Accounts:** `BANK_ACCOUNTS` maps each bank account number to its `REMIT_BANK_ACCT_USE_ID`. A bank may have several accounts. Numbers compare as digits only, without leading zeros.
 - **Receipts:** `AR_CASH_RECEIPTS_ALL` (org_id 82, PKR) + the current `AR_CASH_RECEIPT_HISTORY_ALL` status (REMITTED/CLEARED).
   - Cheque no = ATTRIBUTE7.
   - The `[SFDC:]` id is shown if present, never required.
 - **Rules:**
   1. same use id and exact amount;
-  2. cheque no = ATTRIBUTE7 (if the bank sends one);
+  2. cheque no = ATTRIBUTE7 (if the bank sends one), compared as letters and digits only, ignoring case, spaces, dashes and leading zeros;
   3. value date within 3 working days of DEPOSIT_DATE.
 
 ## Answers (HTTP 200 unless noted)
 
-Every answer has `decision`, `cash_receipt_id`, `receipt_number`, `status_before`, `status_after`, `candidate_ids` and `reason`.
+Every answer has exactly `decision`, `cash_receipt_id`, `receipt_number`, `status_before`, `status_after`, `candidate_ids`, `reason` and `txn_id`. The matching trace (every step and the receipts left after it) is written to the log only.
 
 | decision | meaning | EBS changed? |
 |---|---|---|
 | `would_clear` | exactly one REMITTED receipt matches; shadow mode | no |
 | `cleared` | write mode: cleared, re-read as CLEARED, committed | yes |
 | `clear_failed` | write mode: any error; rolled back | no |
-| `duplicate` | the matching receipt is already CLEARED | no |
+| `duplicate` | already CLEARED: same account, amount and cheque no (any date), or for cash same account, amount and date window | no |
 | `no_match` / `ambiguous` | 0 / 2+ receipts, with candidate ids | no |
 | `reversal_needed` | returned cheque; never reversed here | no |
 | `source_data_problem` | a receipt couldn't be read safely | no |
 | 401/400/404/413 `rejected` | signature, timestamp, payload, unknown bank, size | no |
 | 503 `unavailable` | Oracle unreachable; the bank should retry | no |
 
-**Write mode** needs `ALLOW_EBS_WRITE=true` and `ORA_CLEAR_USER`, `ORA_CLEAR_PASSWORD` and `EBS_USER_ID`. Without them every unique match answers `would_clear`.
+**Thick mode:** if `check-oracle` reports DPY-3015 (the user's password has the old 10G verifier), set `ORA_CLIENT_LIB` to an Oracle Instant Client folder, e.g. `C:\oracle\instantclient_19_33`. Instant Client 19 connects to Oracle 11.2 and later.
+
+**Write mode** needs `ALLOW_EBS_WRITE=true` and `ORA_CLEAR_USER`, `ORA_CLEAR_PASSWORD` and `EBS_USER_ID`. Without the clearing user and password every unique match answers `would_clear`. `EBS_USER_ID` must be the dedicated integration user created by the Oracle team (e.g. KCCL_BANK_MATCHER, resp 51258), never a named person's login: with `ALLOW_EBS_WRITE=true`, an empty `EBS_USER_ID` or 1111 refuses to start.
 
 For one receipt, on the clearing connection:
 
 1. `SELECT ... FOR UPDATE NOWAIT`, then re-check that the receipt is REMITTED and the amount matches.
 2. `fnd_global.apps_initialize(EBS_USER_ID, 51258, 222)` and `mo_global.set_policy_context('S', 82)`.
 3. `ARP_CASHBOOK.clear`: amount cleared = the receipt amount; clear, GL and value date = the bank's value date.
-4. Re-read the status; it must be CLEARED. Then COMMIT. Any error rolls everything back.
+4. Check before COMMIT: exactly one current history row, status CLEARED, and on it one Dr CASH and one Cr REMITTANCE line of the amount in `AR_DISTRIBUTIONS_ALL`. Then COMMIT. Any error rolls everything back. The matcher itself never inserts, updates or deletes AR rows.
 
 The procedure's parameters are read from `ALL_ARGUMENTS` at startup. If any parameter isn't understood, write mode refuses to start.
 
@@ -61,9 +64,9 @@ cd matcher
 
 Fill in `.env` (layout in `.env.example`):
 
-- **Read connection:** `ORA_USER`, `ORA_PASSWORD`, `ORA_DSN`, `ORA_TEST_DB_NAME`.
+- **Read connection:** `ORA_USER`, `ORA_PASSWORD`, `ORA_DSN`, `ORA_TEST_DB_NAME`, `ORA_TEST_SERVER_HOST` (the host name the TEST database reports, e.g. `KCCLTEST`).
   - Use a read-only user, not APPS/SYS, with SELECT on the two AR tables.
-- **Accounts:** `BANK_ACCOUNTS=ABL:<account no>:11268,MCB:<account no>:11272,UBL:<account no>:11271,HBL:<account no>:11269,...`
+- **Accounts:** `BANK_ACCOUNTS=ABL:<account no>:11268,MCB:<account no>:11272,UBL:<account no>:11271,HBL:<account no>:11269,MEEZAN:<account no>:10070,BOK:<account no>:10059,JS:<account no>:11273`
 - **Write mode:** the clearing user needs to run `ARP_CASHBOOK`, `FND_GLOBAL` and `MO_GLOBAL`.
 
 ## Commands (all read-only)
@@ -72,13 +75,14 @@ Fill in `.env` (layout in `.env.example`):
 ..\.venv\Scripts\python -m app.manage check-oracle   # TEST database? REMITTED per account, mode
 ..\.venv\Scripts\python -m app.manage clear-api      # ARP_CASHBOOK.clear parameters (ALL_ARGUMENTS)
 ..\.venv\Scripts\python -m app.manage shadow-test    # every REMITTED receipt: would it clear?
+..\.venv\Scripts\python -m app.manage show-receipt 11415881   # one receipt + its Postman r<id>_* values
 ```
 
 ## Start and stop
 
 Double-click `start.bat`, or run `python -m uvicorn app.main:app --port 8000` in `matcher`.
 
-- **Refusal to start:** the server refuses to start if a setting is wrong, Oracle is unreachable, or `ORA_DSN` isn't the `ORA_TEST_DB_NAME` database.
+- **Refusal to start:** the server refuses to start if a setting is wrong, Oracle is unreachable, or `ORA_DSN` isn't the `ORA_TEST_DB_NAME` database on the `ORA_TEST_SERVER_HOST` server.
 - **Status:** `GET /health` returns the database and the mode.
 - **Stop:** double-click `stop.bat`.
 
@@ -87,7 +91,8 @@ Double-click `start.bat`, or run `python -m uvicorn app.main:app --port 8000` in
 1. Import `postman/collection.json` and `postman/environment.example.json`.
 2. Copy each `BANK_SECRET_<BANK>` from `.env` into the environment.
 3. Set `account_no`, `account_type`, `amount`, `cheque_no` (empty for cash) and `value_date` to a REMITTED receipt on EBS TEST.
-4. For the duplicate case, also set `cleared_amount`, `cleared_cheque_no` and `cleared_value_date` to a CLEARED receipt on the same account.
+4. For the ready requests `Receipt 11415881 (ABL)` and `Receipt 11422846 (Meezan)`, set `r<id>_account_no`, `r<id>_amount`, `r<id>_cheque_no` and `r<id>_value_date` (from `show-receipt`).
+5. For the duplicate case, also set `cleared_amount`, `cleared_cheque_no` and `cleared_value_date` to a CLEARED receipt on the same account.
 
 There is one request per bank in its own format. Four `Case - ...` requests check their expected answer:
 

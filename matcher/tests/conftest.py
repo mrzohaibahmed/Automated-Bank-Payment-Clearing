@@ -1,7 +1,12 @@
+import os
+import tempfile
 from datetime import date
 from decimal import Decimal
 
 import pytest
+
+# Tests never write to the real logs/ folder.
+os.environ["LOG_DIR"] = tempfile.mkdtemp(prefix="matcher-test-logs-")
 
 from app.models import BankTxn, Receipt
 

@@ -51,10 +51,38 @@ def test_no_receipt_with_exact_amount_is_no_match():
     assert v.status == "no_match" and v.receipt is None
 
 
-def test_wrong_cheque_number_is_no_match_and_leading_zeros_count():
+def test_wrong_cheque_number_is_no_match():
     rs = [receipt(1, "100.00", mode="CHEQUE", cheque_no="0012345")]
-    v = run(txn(ACCT, "100.00", "2026-12-09", cheque_no="12345"), rs)
+    v = run(txn(ACCT, "100.00", "2026-12-09", cheque_no="12346"), rs)
     assert v.status == "no_match" and [c.cash_receipt_id for c in v.candidates] == [1]
+
+
+@pytest.mark.parametrize("in_ebs, from_bank", [
+    ("000000004668487", "4668487"),        # leading zeros (receipt 11442849)
+    ("4668487", "0004668487"),
+    ("25 07209265", "2507209265"),         # space (receipt 11462852)
+    ("25-07209265", "25 07209265"),
+    ("fer3434321", "FER3434321"),          # case
+])
+def test_cheque_numbers_compare_without_zeros_spaces_or_case(in_ebs, from_bank):
+    rs = [receipt(1, "100.00", mode="CHEQUE", cheque_no=in_ebs)]
+    v = run(txn(ACCT, "100.00", "2026-12-09", cheque_no=from_bank), rs)
+    assert v.status == "match" and v.receipt.cash_receipt_id == 1
+
+
+@pytest.mark.parametrize("from_bank", ["44668487", "466848", "000", "-"])
+def test_other_cheque_numbers_still_do_not_match(from_bank):
+    rs = [receipt(1, "100.00", mode="CHEQUE", cheque_no="000000004668487"),
+          receipt(2, "100.00", mode="CHEQUE", cheque_no="0")]
+    v = run(txn(ACCT, "100.00", "2026-12-09", cheque_no=from_bank), rs)
+    assert v.status == "no_match"
+
+
+def test_cleared_cheque_with_leading_zeros_is_still_a_duplicate():
+    old = receipt(1, "100.00", status="CLEARED", mode="CHEQUE", cheque_no="0002021741",
+                  receipt_date="2026-11-02")
+    v = run(txn(ACCT, "100.00", "2026-12-09", cheque_no="2021741"), [old])
+    assert v.status == "duplicate"
 
 
 def test_cash_receipt_never_matches_a_cheque_credit():
@@ -114,6 +142,29 @@ def test_cleared_receipt_outside_the_rules_does_not_block_a_match():
     v = run(txn(ACCT, "100.00", "2026-12-09"),
             [receipt(1, "100.00", status="CLEARED", receipt_date="2026-11-02"), receipt(2, "100.00")])
     assert v.status == "match" and v.receipt.cash_receipt_id == 2
+
+
+def test_cleared_with_same_cheque_is_duplicate_whatever_the_date():
+    """Same account, amount and cheque number already CLEARED: the bank sent it twice."""
+    old = receipt(1, "500000.00", status="CLEARED", mode="CHEQUE", cheque_no="10045871",
+                  receipt_date="2026-11-02")
+    v = run(txn(ACCT, "500000.00", "2026-12-09", cheque_no="10045871"), [old])
+    assert v.status == "duplicate" and [c.cash_receipt_id for c in v.candidates] == [1]
+
+
+def test_cleared_with_same_cheque_blocks_a_remitted_match():
+    old = receipt(1, "500000.00", status="CLEARED", mode="CHEQUE", cheque_no="10045871",
+                  receipt_date="2026-11-02")
+    new = receipt(2, "500000.00", mode="CHEQUE", cheque_no="10045871")
+    v = run(txn(ACCT, "500000.00", "2026-12-09", cheque_no="10045871"), [old, new])
+    assert v.status == "ambiguous" and v.receipt is None
+
+
+def test_cleared_with_another_cheque_is_not_a_duplicate():
+    old = receipt(1, "500000.00", status="CLEARED", mode="CHEQUE", cheque_no="10045870",
+                  receipt_date="2026-11-02")
+    v = run(txn(ACCT, "500000.00", "2026-12-09", cheque_no="10045871"), [old])
+    assert v.status == "no_match"
 
 
 def test_other_statuses_are_ignored():

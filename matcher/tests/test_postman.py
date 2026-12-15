@@ -21,10 +21,12 @@ needs_node = pytest.mark.skipif(shutil.which("node") is None, reason="Node.js no
 def test_postman_files_hold_no_secrets():
     collection = json.loads(COLLECTION.read_text(encoding="utf-8"))
     environment = json.loads(ENVIRONMENT.read_text(encoding="utf-8"))
-    assert len(collection["item"]) == 11
+    assert len(collection["item"]) == 16
     secrets = [v for v in environment["values"] if v["key"].startswith("BANK_SECRET_")]
     assert len(secrets) == 7 and all(v["value"] == "" and v["type"] == "secret" for v in secrets)
     assert "BANK_SECRET_" not in json.dumps(collection["item"])
+    receipt_vars = [v for v in environment["values"] if v["key"].startswith("r114")]
+    assert len(receipt_vars) == 8 and all(v["value"] == "" for v in receipt_vars)
 
 
 NODE_SHIM = r"""
@@ -38,7 +40,8 @@ const pm = {
             headers: {upsert(h) { headers[h.key] = h.value; }}},
   environment: {get(k) { return input.env[k]; }},
   info: {requestName: input.name},
-  variables: {set(k, v) { vars[k] = v; }, get(k) { return vars[k]; },
+  variables: {set(k, v) { vars[k] = v; },
+              get(k) { return k in vars ? vars[k] : (k in input.collection ? input.collection[k] : input.env[k]); },
               replaceIn(s) { return s.replace(/\{\{([^{}]+)\}\}/g, (m, k) => k in vars ? vars[k] : m); }},
 };
 const CryptoJS = {
@@ -54,11 +57,13 @@ process.stdout.write(JSON.stringify({body, headers}));
 """
 
 
-def _run_pre_request(item, env, script):
+def _run_pre_request(item, env, script, collection_vars=None):
     req = item["request"]
+    collection_vars = collection_vars or {}
     out = subprocess.run(["node", "-e", NODE_SHIM], capture_output=True, text=True, encoding="utf-8",
                          input=json.dumps({"script": script, "body": req["body"]["raw"], "name": item["name"],
-                                           "path": req["url"]["path"], "env": env}), timeout=30)
+                                           "path": req["url"]["path"], "env": env,
+                                           "collection": collection_vars}), timeout=30)
     assert out.returncode == 0, out.stderr
     return json.loads(out.stdout)
 
@@ -82,7 +87,7 @@ def test_every_request_is_signed_and_read_correctly(client, bank_secrets, seen, 
     env = {f"BANK_SECRET_{b}": v.decode() for b, v in bank_secrets.items()}
     env.update(account_no="0123456789", account_type="PLS", amount="1234567.89",
                cheque_no=cheque, value_date="2026-12-09")
-    for item in [i for i in collection["item"] if not i["name"].startswith("Case - ")]:
+    for item in [i for i in collection["item"] if not i["name"].startswith(("Case - ", "Receipt "))]:
         got = _run_pre_request(item, env, script)
         assert "error" not in got, (item["name"], got)
         assert "{{" not in got["body"]
@@ -93,7 +98,8 @@ def test_every_request_is_signed_and_read_correctly(client, bank_secrets, seen, 
         assert r.status_code == 200, (item["name"], r.text)
         t = seen[-1]
         assert (t.account_no, t.account_type, t.amount, t.cheque_no, t.value_date) == \
-               ("0123456789", "PLS", Decimal("1234567.89"), cheque or None, date(2026, 12, 9)), item["name"]
+               ("0123456789", None if t.bank == "MCB" else "PLS", Decimal("1234567.89"),
+                cheque or None, date(2026, 12, 9)), item["name"]
     assert len({t.bank for t in seen}) == 7
 
     got = _run_pre_request(collection["item"][0], env, script)
@@ -137,3 +143,62 @@ def test_the_four_cases(client, bank_secrets, seen):
     code, t, _ = answers["Case - returned cheque (ABL)"]
     assert code == 200 and (t.txn_type, t.cheque_no) == ("RETURN", "777")
     assert len(seen) == 3                     # the bad signature never reached matching
+
+
+@needs_node
+def test_the_ready_receipt_requests_use_their_own_values(client, bank_secrets, seen):
+    collection = json.loads(COLLECTION.read_text(encoding="utf-8"))
+    script = "\n".join(collection["event"][0]["script"]["exec"])
+    env = {f"BANK_SECRET_{b}": v.decode() for b, v in bank_secrets.items()}
+    env.update(account_no="9999999999", account_type="CD", amount="1.00", cheque_no="1",
+               value_date="2026-01-01",
+               r11415881_account_no="0011223344", r11415881_amount="250000.00",
+               r11415881_cheque_no="10045871", r11415881_value_date="2026-12-09",
+               r11422846_account_no="0055667788", r11422846_amount="75000.50",
+               r11422846_cheque_no="", r11422846_value_date="2026-12-10")
+    items = {i["name"]: i for i in collection["item"]
+             if i["name"] in ("Receipt 11415881 (ABL)", "Receipt 11422846 (Meezan)")}
+    assert len(items) == 2
+    expect = {"Receipt 11415881 (ABL)": ("ABL", "0011223344", Decimal("250000.00"), "10045871",
+                                         date(2026, 12, 9)),
+              "Receipt 11422846 (Meezan)": ("MEEZAN", "0055667788", Decimal("75000.50"), None,
+                                            date(2026, 12, 10))}
+    for name, item in items.items():
+        got = _run_pre_request(item, env, script)
+        assert "error" not in got, (name, got)
+        r = client.post(item["request"]["url"]["raw"].replace("{{base_url}}", ""),
+                        content=got["body"].encode("utf-8"),
+                        headers={"Content-Type": "application/json", **got["headers"]})
+        assert r.status_code == 200, (name, r.text)
+        t = seen[-1]
+        assert (t.bank, t.account_no, t.amount, t.cheque_no, t.value_date) == expect[name]
+
+    missing = {k: v for k, v in env.items() if not k.startswith("r11415881_")}
+    got = _run_pre_request(items["Receipt 11415881 (ABL)"], missing, script)
+    assert "Set r11415881_account_no" in got["error"]
+
+
+@needs_node
+def test_the_remitted_receipt_requests_carry_their_own_values(client, bank_secrets, seen):
+    """Receipts 11469849/50/51: values from the collection's own variables, not the environment."""
+    collection = json.loads(COLLECTION.read_text(encoding="utf-8"))
+    script = "\n".join(collection["event"][0]["script"]["exec"])
+    cvars = {v["key"]: v["value"] for v in collection["variable"]}
+    env = {f"BANK_SECRET_{b}": v.decode() for b, v in bank_secrets.items()}
+    env.update(account_no="9999999999", account_type="PLS", amount="1.00", cheque_no="1",
+               value_date="2026-01-01")
+    expect = {"11469849": ("UBL", "32802903274", Decimal("2000000.00"), "111"),
+              "11469850": ("HBL", "0042-79014657-03", Decimal("250000.00"), "125"),
+              "11469851": ("ABL", "1000-0246750063", Decimal("600000.00"), "5102320315")}
+    for rid, (bank, acct, amount, cheque) in expect.items():
+        [item] = [i for i in collection["item"] if i["name"].startswith(f"Receipt {rid} ")]
+        assert item["name"].endswith("expect would_clear")
+        got = _run_pre_request(item, env, script, cvars)
+        assert "error" not in got, (rid, got)
+        r = client.post(item["request"]["url"]["raw"].replace("{{base_url}}", ""),
+                        content=got["body"].encode("utf-8"),
+                        headers={"Content-Type": "application/json", **got["headers"]})
+        assert r.status_code == 200, (rid, r.text)
+        t = seen[-1]
+        assert (t.bank, t.account_no, t.amount, t.cheque_no, t.value_date, t.account_type) == \
+               (bank, acct, amount, cheque, date(2026, 12, 14), "CD")

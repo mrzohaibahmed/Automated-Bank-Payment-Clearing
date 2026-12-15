@@ -34,10 +34,17 @@ class ConfigError(ValueError):
     """A setting in .env is missing or not valid."""
 
 
+def account_key(account: str | None) -> str:
+    """How account numbers are compared: digits only, leading zeros removed, so
+    "0001-895272" and "1895272" are the same account. "" if there are no non-zero digits."""
+    return "".join(ch for ch in (account or "") if ch.isdigit()).lstrip("0")
+
+
 def bank_accounts() -> dict[tuple[str, str], int]:
-    """BANK_ACCOUNTS: the company's collection accounts, (bank, account digits) -> the EBS
+    """BANK_ACCOUNTS: the company's collection accounts, (bank, account_key) -> the EBS
     REMIT_BANK_ACCT_USE_ID. Written as BANK:ACCOUNT_NUMBER:USE_ID, comma separated, e.g.
     BANK_ACCOUNTS=ABL:0123456789:11268,MCB:0987654321:11272
+    A bank may have several accounts, each with its own use id.
     """
     raw = os.environ.get("BANK_ACCOUNTS", "").strip()
     if not raw:
@@ -48,7 +55,7 @@ def bank_accounts() -> dict[tuple[str, str], int]:
         parts = [p.strip() for p in item.strip().split(":")]
         if len(parts) != 3:
             raise ConfigError(f"BANK_ACCOUNTS: {item.strip()!r} is not BANK:ACCOUNT_NUMBER:USE_ID")
-        bank, acct, use_id = parts[0].upper(), "".join(ch for ch in parts[1] if ch.isdigit()), parts[2]
+        bank, acct, use_id = parts[0].upper(), account_key(parts[1]), parts[2]
         if bank not in BANK_SLUGS.values():
             raise ConfigError(f"BANK_ACCOUNTS: unknown bank {parts[0]!r}")
         if not acct:
@@ -56,7 +63,8 @@ def bank_accounts() -> dict[tuple[str, str], int]:
         if not use_id.isdigit():
             raise ConfigError(f"BANK_ACCOUNTS: use id {use_id!r} must be a number")
         if (bank, acct) in out:
-            raise ConfigError(f"BANK_ACCOUNTS: {bank} {acct} is listed twice")
+            raise ConfigError(f"BANK_ACCOUNTS: {bank} {parts[1]} is listed twice (account numbers "
+                              "are compared as digits without leading zeros)")
         if int(use_id) in out.values():
             raise ConfigError(f"BANK_ACCOUNTS: use id {use_id} is given to two accounts")
         out[(bank, acct)] = int(use_id)

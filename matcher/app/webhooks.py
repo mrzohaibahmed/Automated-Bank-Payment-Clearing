@@ -20,7 +20,8 @@ the matching rules, and answer 200 with a "decision":
   source_data_problem    a receipt couldn't be read safely; nothing decided
 with cash_receipt_id, receipt_number and status_before / status_after.
 Oracle unreachable -> 503, so the bank retries later.
-Nothing is stored anywhere: every request and decision is logged to the console only.
+Nothing is stored in a database: every request and decision is logged (console + daily log file).
+The caller gets only PUBLIC_FIELDS; the matching trace stays in the log.
 """
 
 import logging
@@ -41,6 +42,10 @@ log = logging.getLogger("matcher.webhooks")
 router = APIRouter()
 
 _MAX_LOGGED_BODY = 500
+# What the caller (the bank) gets back. Everything else (trace, account, amount, mode, EBS
+# outputs) stays in the log only, so other receipts' ids never leave the server.
+PUBLIC_FIELDS = ("decision", "cash_receipt_id", "receipt_number", "status_before", "status_after",
+                 "candidate_ids", "reason", "txn_id")
 
 
 def _reject(status: int, bank: str, code: str, detail: str, body: bytes,
@@ -119,7 +124,11 @@ def _handle(bank: str, body: bytes, timestamp: str | None, signature: str | None
     log.info("DECISION %s %s -> %s receipt=%s (%s -> %s) candidates=%s: %s", txn.bank, txn.txn_id,
              result.get("decision"), result.get("cash_receipt_id"), result.get("status_before"),
              result.get("status_after"), result.get("candidate_ids"), result.get("reason"))
-    return JSONResponse(status_code=200, content=result)
+    if result.get("trace"):
+        log.info("TRACE %s %s use_id=%s mode=%s ebs=%s: %s", txn.bank, txn.txn_id,
+                 result.get("remit_bank_acct_use_id"), result.get("mode"), result.get("ebs"),
+                 " | ".join(f"{t['step']}: {t['remaining']}" for t in result["trace"]))
+    return JSONResponse(status_code=200, content={k: result.get(k) for k in PUBLIC_FIELDS})
 
 
 @router.post("/webhooks/{bank_slug}")

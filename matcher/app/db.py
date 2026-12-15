@@ -13,6 +13,8 @@ Clearing connection (ORA_CLEAR_USER), write mode only:
 
 Write mode needs ALLOW_EBS_WRITE=true AND ORA_CLEAR_USER, ORA_CLEAR_PASSWORD and
 EBS_USER_ID; otherwise the server runs in shadow mode (a unique match answers would_clear).
+With ALLOW_EBS_WRITE=true, an empty EBS_USER_ID or a named person's login (1111) refuses
+to start: clearing must run as the dedicated integration user.
 
 TEST only: every connection checks the database name against ORA_TEST_DB_NAME, and the
 server refuses to start if Oracle is unreachable or is not the TEST database.
@@ -33,7 +35,7 @@ from typing import Any
 
 import oracledb
 
-from .config import ConfigError, bank_accounts
+from .config import ConfigError, account_key, bank_accounts
 from .models import CLEARED, REMITTED, Receipt, SourceDataError
 
 log = logging.getLogger("matcher.oracle")
@@ -41,6 +43,7 @@ log = logging.getLogger("matcher.oracle")
 PRIVILEGED_USERS = frozenset({"SYS", "SYSTEM", "APPS", "APPLSYS", "APPLSYSPUB", "SYSADMIN"})
 CURRENCY = "PKR"
 DEFAULT_RESP_ID = 51258       # responsibility for fnd_global.apps_initialize
+REFUSED_EBS_USER_IDS = {1111}  # named people's logins: clearing must run as the integration user
 DEFAULT_RESP_APPL_ID = 222    # Receivables
 MODULE_NAME = "APC_MATCHER"
 
@@ -72,13 +75,21 @@ class OraSettings:
     accounts: dict                  # (bank, account digits) -> REMIT_BANK_ACCT_USE_ID
     clear: ClearSettings | None     # None = shadow mode
     shadow_reason: str = ""
+    client_lib: str = ""            # ORA_CLIENT_LIB: Instant Client folder = thick mode
+    test_server_host: str = ""      # ORA_TEST_SERVER_HOST: the TEST database server's host name
 
     @property
     def mode(self) -> str:
         return "WRITE" if self.clear else "SHADOW"
 
+    @property
+    def driver(self) -> str:
+        return (f"thick mode, Oracle Instant Client {self.client_lib}" if self.client_lib
+                else "thin mode, no Oracle client")
+
     def use_id(self, bank: str, account_no: str) -> int | None:
-        return self.accounts.get((bank, "".join(ch for ch in account_no if ch.isdigit())))
+        key = account_key(account_no)
+        return self.accounts.get((bank, key)) if key else None
 
 
 def _env(name: str) -> str:
@@ -105,7 +116,8 @@ def _allow_write() -> bool:
 
 def settings() -> OraSettings:
     """All Oracle settings from .env. Raises ConfigError with what is missing or wrong."""
-    values = {k: _env(k) for k in ("ORA_USER", "ORA_PASSWORD", "ORA_DSN", "ORA_TEST_DB_NAME")}
+    values = {k: _env(k) for k in ("ORA_USER", "ORA_PASSWORD", "ORA_DSN", "ORA_TEST_DB_NAME",
+                                   "ORA_TEST_SERVER_HOST")}
     missing = [k for k, v in values.items() if not v]
     if missing:
         raise ConfigError("Missing in .env: " + ", ".join(missing))
@@ -118,7 +130,14 @@ def settings() -> OraSettings:
 
     clear, reason = None, ""
     if _allow_write():
-        need = [k for k in ("ORA_CLEAR_USER", "ORA_CLEAR_PASSWORD", "EBS_USER_ID") if not _env(k)]
+        user_id = _env("EBS_USER_ID")
+        if not user_id:
+            raise ConfigError("ALLOW_EBS_WRITE=true but EBS_USER_ID is empty: set it to the dedicated "
+                              "integration user created by the Oracle team. Write mode refused.")
+        if user_id.isdigit() and int(user_id) in REFUSED_EBS_USER_IDS:
+            raise ConfigError(f"EBS_USER_ID {user_id} is a named person's login, not the dedicated "
+                              "integration user. Write mode refused.")
+        need = [k for k in ("ORA_CLEAR_USER", "ORA_CLEAR_PASSWORD") if not _env(k)]
         if need:
             reason = "ALLOW_EBS_WRITE=true but " + ", ".join(need) + " not set"
         else:
@@ -127,9 +146,15 @@ def settings() -> OraSettings:
                                   _number("EBS_RESP_APPL_ID", DEFAULT_RESP_APPL_ID))
     else:
         reason = "ALLOW_EBS_WRITE is not true"
+    client_lib = _env("ORA_CLIENT_LIB")
+    if client_lib and not os.path.isfile(os.path.join(client_lib, "oci.dll" if os.name == "nt"
+                                                      else "libclntsh.so")):
+        raise ConfigError(f"ORA_CLIENT_LIB {client_lib!r} is not an Oracle Instant Client folder "
+                          "(no oci.dll in it)")
     return OraSettings(values["ORA_USER"], values["ORA_PASSWORD"], values["ORA_DSN"],
                        values["ORA_TEST_DB_NAME"].upper(), schema.upper(),
-                       _number("EBS_ORG_ID", 82), bank_accounts(), clear, reason)
+                       _number("EBS_ORG_ID", 82), bank_accounts(), clear, reason, client_lib,
+                       values["ORA_TEST_SERVER_HOST"].upper())
 
 
 # ================================================================ connections
@@ -137,24 +162,45 @@ _lock = threading.Lock()
 _state: dict[str, Any] = {"read": None, "clear": None, "settings": None, "clear_call": None}
 
 
+_client: dict[str, str | None] = {"lib": None}   # thick mode can be switched on once per process
+
+
+def use_client(lib_dir: str) -> None:
+    """Thick mode (Oracle Instant Client) when ORA_CLIENT_LIB is set; needed for users whose
+    password still has the old 10G verifier (DPY-3015 in thin mode). Once per process."""
+    if not lib_dir or _client["lib"] == lib_dir:
+        return
+    if _client["lib"] is not None:
+        raise ConfigError(f"Oracle Instant Client already loaded from {_client['lib']}; "
+                          "restart to use another folder")
+    oracledb.init_oracle_client(lib_dir=lib_dir)
+    _client["lib"] = lib_dir
+
+
 def _open(user: str, password: str, dsn: str):
     """The one place that opens connections (tests replace it). Thin mode: no Oracle client."""
     return oracledb.create_pool(user=user, password=password, dsn=dsn, min=1, max=8, increment=1)
 
 
-def database_names(conn) -> tuple[str, str]:
+def database_names(conn) -> tuple[str, str, str]:
+    """(database name, container name, server host name), as the database reports them."""
     with conn.cursor() as cur:
-        cur.execute("SELECT sys_context('USERENV', 'DB_NAME'), sys_context('USERENV', 'CON_NAME') "
-                    "FROM dual")
-        db_name, con_name = cur.fetchone()
-    return (db_name or "").upper(), (con_name or "").upper()
+        cur.execute("SELECT sys_context('USERENV', 'DB_NAME'), sys_context('USERENV', 'CON_NAME'), "
+                    "sys_context('USERENV', 'SERVER_HOST') FROM dual")
+        db_name, con_name, host = cur.fetchone()
+    return (db_name or "").upper(), (con_name or "").upper(), (host or "").upper()
 
 
-def check_test_database(conn, s: OraSettings) -> tuple[str, str]:
+def check_test_database(conn, s: OraSettings) -> tuple[str, str, str]:
+    """Refuse unless both the database name AND the server host are the TEST ones. The host
+    matters because a TEST copy of production can keep production's database name."""
     names = database_names(conn)
-    if s.test_db_name not in names:
+    if s.test_db_name not in names[:2]:
         raise ConfigError(f"ORA_DSN reaches database {names[0]} (container {names[1]}), not the TEST "
                           f"database {s.test_db_name} named in ORA_TEST_DB_NAME. Refused.")
+    if names[2] != s.test_server_host:
+        raise ConfigError(f"ORA_DSN reaches database {names[0]} on server {names[2] or '?'}, not on the "
+                          f"TEST server {s.test_server_host} named in ORA_TEST_SERVER_HOST. Refused.")
     return names
 
 
@@ -175,6 +221,7 @@ def start(s: OraSettings | None = None) -> OraSettings:
     s = s or settings()
     with _lock:
         stop_locked()
+        use_client(s.client_lib)
         read, names = _verified_pool(s.user, s.password, s)
         _state.update(read=read, settings=s)
         if s.clear:
@@ -186,8 +233,8 @@ def start(s: OraSettings | None = None) -> OraSettings:
             except BaseException:
                 stop_locked()
                 raise
-    log.info("Connected to Oracle TEST database %s (container %s) as %s; org_id %s; %s mode%s",
-             names[0], names[1], s.user, s.org_id, s.mode,
+    log.info("Connected to Oracle TEST database %s (container %s, server %s) as %s (%s); "
+             "org_id %s; %s mode%s", names[0], names[1], names[2], s.user, s.driver, s.org_id, s.mode,
              f" (clearing as {s.clear.user})" if s.clear else f" ({s.shadow_reason})")
     return s
 
@@ -326,6 +373,15 @@ def receipts_for(conn, s: OraSettings, use_id: int, amount: Decimal) -> list[Rec
         return [receipt_from_row(r) for r in _rows(cur)]
 
 
+def receipt_by_id(conn, s: OraSettings, rid: int) -> dict[str, Any] | None:
+    """One receipt (any status) as read, or None. Read-only."""
+    with conn.cursor() as cur:
+        cur.execute(receipt_sql(s, "cr.cash_receipt_id = :rid"),
+                    {"org_id": s.org_id, "ccy": CURRENCY, "rid": rid})
+        rows = _rows(cur)
+    return rows[0] if rows else None
+
+
 def remitted_receipts(conn, s: OraSettings, limit: int = 1000) -> list[dict[str, Any]]:
     """All REMITTED receipts in the org (rows as read; for the shadow test)."""
     sql = receipt_sql(s, "h.status = :remitted ORDER BY cr.deposit_date, cr.cash_receipt_id "
@@ -431,18 +487,56 @@ def _lock_receipt(cur, s: OraSettings, rid: int) -> dict[str, Any] | None:
     return rows[0] if rows else None
 
 
-def _status(cur, s: OraSettings, rid: int) -> str | None:
-    cur.execute(f"SELECT status FROM {s.ebs_schema}.ar_cash_receipt_history_all "
+def _current_history(cur, s: OraSettings, rid: int) -> list[dict[str, Any]]:
+    cur.execute(f"SELECT cash_receipt_history_id, status FROM {s.ebs_schema}.ar_cash_receipt_history_all "
                 "WHERE cash_receipt_id = :rid AND current_record_flag = 'Y'", {"rid": rid})
-    row = cur.fetchone()
-    return row[0] if row else None
+    return _rows(cur)
+
+
+def _distributions(cur, s: OraSettings, crh_id: int) -> list[dict[str, Any]]:
+    cur.execute(f"SELECT source_type, amount_dr, amount_cr FROM {s.ebs_schema}.ar_distributions_all "
+                "WHERE source_table = 'CRH' AND source_id = :crh_id AND org_id = :org_id",
+                {"crh_id": crh_id, "org_id": s.org_id})
+    return _rows(cur)
+
+
+def _check_cleared(cur, s: OraSettings, rid: int, amount: Decimal, details: dict[str, Any]) -> None:
+    """After ARP_CASHBOOK.clear, before COMMIT: everything Oracle should have created is there.
+
+    Exactly one current history row, status CLEARED, and on that row's distributions one
+    CASH line debiting the amount and one REMITTANCE line crediting it. Else ClearError.
+    """
+    hist = _current_history(cur, s, rid)
+    if len(hist) != 1 or hist[0]["status"] != CLEARED:
+        details["status_after"] = ",".join(str(h["status"]) for h in hist) or None
+        raise ClearError(f"ARP_CASHBOOK.clear ran but the current status is "
+                         f"{details['status_after']!r} ({len(hist)} current history row(s)), "
+                         "not CLEARED; rolled back", details)
+    crh_id = int(hist[0]["cash_receipt_history_id"])
+    details["cash_receipt_history_id"] = crh_id
+    returned = details.get("p_crh_id")
+    if returned not in (None, "") and int(Decimal(returned)) != crh_id:
+        raise ClearError(f"ARP_CASHBOOK.clear returned history id {returned} but the current row "
+                         f"is {crh_id}; rolled back", details)
+
+    def same(v) -> bool:
+        return v is not None and Decimal(v) == amount
+
+    dists = _distributions(cur, s, crh_id)
+    cash = [d for d in dists if d["source_type"] == "CASH" and same(d["amount_dr"])]
+    remittance = [d for d in dists if d["source_type"] == "REMITTANCE" and same(d["amount_cr"])]
+    if len(cash) != 1 or len(remittance) != 1:
+        raise ClearError(f"History row {crh_id} does not have exactly one Dr CASH and one "
+                         f"Cr REMITTANCE line of {amount} in AR_DISTRIBUTIONS_ALL "
+                         f"(found {len(dists)} line(s)); rolled back", details)
 
 
 def clear_in_ebs(cash_receipt_id: int, value_date: date, amount: Decimal) -> dict[str, Any]:
     """Clear one receipt in EBS on the clearing connection, all or nothing.
 
     Lock (NOWAIT) -> re-check REMITTED and amount -> apps_initialize + org context ->
-    ARP_CASHBOOK.clear -> re-read status (must be CLEARED) -> COMMIT.
+    ARP_CASHBOOK.clear -> check one current CLEARED history row with its Dr CASH /
+    Cr REMITTANCE distributions -> COMMIT. This code itself never writes to an AR table.
     Any error: ROLLBACK and ClearError (EBS unchanged). Returns status before/after.
     """
     s = current_settings()
@@ -489,12 +583,8 @@ def clear_in_ebs(cash_receipt_id: int, value_date: date, amount: Decimal) -> dic
                     "END;",
                     {**binds, "user_id": s.clear.ebs_user_id, "resp_id": s.clear.resp_id,
                      "resp_appl_id": s.clear.resp_appl_id, "org_id": s.org_id})
-                after = _status(cur, s, cash_receipt_id)
                 details.update({n.lower(): _text(v.getvalue()) for n, v in outs.items()})
-                if after != CLEARED:
-                    details["status_after"] = after
-                    raise ClearError(f"ARP_CASHBOOK.clear ran but the status is {after!r}, not "
-                                     "CLEARED; rolled back", details)
+                _check_cleared(cur, s, cash_receipt_id, amount, details)
             conn.commit()
             details["status_after"] = CLEARED
             return details

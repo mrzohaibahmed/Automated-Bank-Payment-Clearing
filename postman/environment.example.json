@@ -57,6 +57,54 @@
       "enabled": true
     },
     {
+      "key": "r11415881_account_no",
+      "value": "",
+      "type": "default",
+      "enabled": true
+    },
+    {
+      "key": "r11415881_amount",
+      "value": "",
+      "type": "default",
+      "enabled": true
+    },
+    {
+      "key": "r11415881_cheque_no",
+      "value": "",
+      "type": "default",
+      "enabled": true
+    },
+    {
+      "key": "r11415881_value_date",
+      "value": "",
+      "type": "default",
+      "enabled": true
+    },
+    {
+      "key": "r11422846_account_no",
+      "value": "",
+      "type": "default",
+      "enabled": true
+    },
+    {
+      "key": "r11422846_amount",
+      "value": "",
+      "type": "default",
+      "enabled": true
+    },
+    {
+      "key": "r11422846_cheque_no",
+      "value": "",
+      "type": "default",
+      "enabled": true
+    },
+    {
+      "key": "r11422846_value_date",
+      "value": "",
+      "type": "default",
+      "enabled": true
+    },
+    {
       "key": "BANK_SECRET_ABL",
       "value": "",
       "type": "secret",

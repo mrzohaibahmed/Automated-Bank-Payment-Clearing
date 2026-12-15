@@ -40,3 +40,23 @@ def test_holiday_is_skipped():
 
 def test_value_date_before_base_is_outside_window():
     assert not within_working_days(date(2026, 12, 9), date(2026, 12, 10), 3)
+
+
+def test_log_file_is_written_to_log_dir(tmp_path, monkeypatch):
+    import logging
+
+    from app import main
+    monkeypatch.setenv("LOG_DIR", str(tmp_path))
+    root = logging.getLogger()
+    before = list(root.handlers)
+    try:
+        path = main.log_to_file()
+        assert main.log_to_file() == path and len(root.handlers) == len(before) + 1   # added once
+        logging.getLogger("matcher.test").warning("hello log file")
+        for h in root.handlers:
+            h.flush()
+        assert path == tmp_path / "matcher.log" and "hello log file" in path.read_text(encoding="utf-8")
+    finally:
+        for h in root.handlers[len(before):]:
+            root.removeHandler(h)
+            h.close()

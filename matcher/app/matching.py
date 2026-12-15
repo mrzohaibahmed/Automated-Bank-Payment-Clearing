@@ -9,8 +9,13 @@ maps each company account number to it. Rules, in order, applied to REMITTED and
 CLEARED receipts alike:
   1. same REMIT_BANK_ACCT_USE_ID and exactly equal amount
   2. cheque number: if the bank sends one, the receipt must be a cheque with
-     exactly that number (ATTRIBUTE7; leading zeros count)
+     that number (ATTRIBUTE7), compared as letters and digits only, ignoring case,
+     spaces, dashes and leading zeros
   3. bank value date within 3 working days of the receipt's DEPOSIT_DATE
+Duplicates: a CLEARED receipt with the same account, amount and cheque number is
+the same payment already cleared, whatever its date. Without a cheque number a
+CLEARED receipt only counts if it also passes the date rule (otherwise every cash
+payment of a common amount would look like an old one).
 Then: 1 REMITTED + 0 CLEARED -> match; 0 REMITTED + CLEARED -> duplicate;
 none -> no_match; anything else -> ambiguous.
 
@@ -40,17 +45,20 @@ def _filter(name: str, rs: list[Receipt], keep: Callable[[Receipt], bool],
     return out
 
 
-def digits(account: str | None) -> str:
-    """Account numbers are compared as digits only (banks may send dashes or spaces)."""
-    return "".join(ch for ch in (account or "") if ch.isdigit())
+def cheque_key(cheque: str | None) -> str:
+    """How cheque numbers are compared: letters and digits only, upper case, leading zeros
+    removed. So "000000004668487" = "4668487" and "25 07209265" = "2507209265"."""
+    return "".join(ch for ch in (cheque or "").upper() if ch.isalnum()).lstrip("0")
 
 
 def _cheque_rule(txn: BankTxn, rs: list[Receipt], trace: list[Step]) -> list[Receipt]:
     if txn.cheque_no is None:
         trace.append(("same cheque no (bank sent none; step skipped)", _ids(rs)))
         return rs
+    want = cheque_key(txn.cheque_no)
     return _filter("same cheque no", rs,
-                   lambda r: r.payment_mode == "CHEQUE" and r.cheque_no == txn.cheque_no, trace)
+                   lambda r: bool(want) and r.payment_mode == "CHEQUE" and cheque_key(r.cheque_no) == want,
+                   trace)
 
 
 def match(txn: BankTxn, receipts: Iterable[Receipt], use_id: int | None,
@@ -98,6 +106,10 @@ def match(txn: BankTxn, receipts: Iterable[Receipt], use_id: int | None,
         return verdict("no_match", f"Cheque {txn.cheque_no!r} matches none of the "
                                    f"{len(before)} receipt(s) with this account and amount", before)
 
+    # Same account, amount AND cheque number already CLEARED: a duplicate whatever the date
+    same_cheque_cleared = ([r for r in rs if r.status == CLEARED]
+                           if txn.cheque_no is not None else [])
+
     if txn.value_date is None:
         return verdict("no_match", "The bank sent no value date, so the date rule can't be checked",
                        rs)
@@ -105,14 +117,14 @@ def match(txn: BankTxn, receipts: Iterable[Receipt], use_id: int | None,
     rs = _filter(f"value date within {VALUE_DATE_WINDOW_WORKING_DAYS} working days of deposit date",
                  rs, lambda r: within_working_days(txn.value_date, r.deposit_date,
                                                    VALUE_DATE_WINDOW_WORKING_DAYS, hol), trace)
+    remitted = [r for r in rs if r.status == REMITTED]
+    cleared = same_cheque_cleared or [r for r in rs if r.status == CLEARED]
+    rs = remitted + cleared
     if not rs:
         return verdict("no_match", f"Value date {txn.value_date} is outside the "
                                    f"{VALUE_DATE_WINDOW_WORKING_DAYS}-working-day window after the "
                                    f"deposit date of all {len(before)} receipt(s) with this account "
                                    "and amount", before)
-
-    remitted = [r for r in rs if r.status == REMITTED]
-    cleared = [r for r in rs if r.status == CLEARED]
     if len(remitted) == 1 and not cleared:
         r = remitted[0]
         return verdict("match", f"Exactly one REMITTED receipt matches: {r.cash_receipt_id} "
