@@ -150,20 +150,20 @@ def _process(bank: str, body: bytes, timestamp: str | None, signature: str | Non
     except adapters.PayloadError as exc:
         return (*_rejected(400, bank, "BAD_PAYLOAD", str(exc), body, client), None)
 
-    log.info("RECEIVED %s %s %s %s to %s value_date=%s cheque=%s client=%s", txn.bank, txn.txn_id,
+    log.info("RECEIVED %s %r %s %s to %r value_date=%s cheque=%r client=%s", txn.bank, txn.txn_id,
              txn.txn_type, txn.amount, txn.account_no, txn.value_date, txn.cheque_no, client)
     try:
         result = decide(txn)
     except (oracledb.Error, ConfigError) as exc:
-        log.error("ORACLE UNAVAILABLE %s %s: %s", txn.bank, txn.txn_id, exc)
+        log.error("ORACLE UNAVAILABLE %s %r: %s", txn.bank, txn.txn_id, exc)
         return 503, {"status": "unavailable", "bank": txn.bank, "txn_id": txn.txn_id,
                      "detail": "Oracle EBS TEST could not be read; nothing was decided. "
                                "Retry later."}, None
-    log.info("DECISION %s %s -> %s receipt=%s (%s -> %s) candidates=%s: %s", txn.bank, txn.txn_id,
+    log.info("DECISION %s %r -> %s receipt=%s (%s -> %s) candidates=%s: %s", txn.bank, txn.txn_id,
              result.get("decision"), result.get("cash_receipt_id"), result.get("status_before"),
              result.get("status_after"), result.get("candidate_ids"), result.get("reason"))
     if result.get("trace"):
-        log.info("TRACE %s %s use_id=%s mode=%s ebs=%s: %s", txn.bank, txn.txn_id,
+        log.info("TRACE %s %r use_id=%s mode=%s ebs=%s: %s", txn.bank, txn.txn_id,
                  result.get("remit_bank_acct_use_id"), result.get("mode"), result.get("ebs"),
                  " | ".join(f"{t['step']}: {t['remaining']}" for t in result["trace"]))
     answer = {k: result.get(k) for k in PUBLIC_FIELDS}

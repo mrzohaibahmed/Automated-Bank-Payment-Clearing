@@ -131,6 +131,20 @@ def test_bok_json_number_is_read_exactly_not_as_float():
     assert to_bank_txn("BOK", body.encode()).amount == Decimal("0.30")
 
 
+@pytest.mark.parametrize("bank, old, new", [
+    ("ABL", '"750000.10"', '"1E+40"'),               # Decimal can't quantize it: InvalidOperation
+    ("HBL", '"750,000.10"', '"1E+40"'),
+    ("BOK", "750000.10", "1E+40"),                   # a raw JSON number
+    ("UBL", "75000010", "7" * 40),                   # paisa far beyond any amount
+    ("BOK", "750000.10", "7" * 5000),                # an integer too long for Python to read
+])
+def test_absurd_amounts_are_a_payload_error_not_a_crash(bank, old, new):
+    body = SAMPLES[bank][0]
+    assert old in body
+    with pytest.raises(PayloadError):
+        to_bank_txn(bank, body.replace(old, new, 1).encode())
+
+
 def test_bank_comes_from_the_url_not_the_payload():
     body = SAMPLES["ABL"][0].replace('"txnRef"', '"bank":"HBL","txnRef"')
     assert to_bank_txn("ABL", body.encode()).bank == "ABL"

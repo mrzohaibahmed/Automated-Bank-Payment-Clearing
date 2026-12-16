@@ -55,7 +55,7 @@ The procedure's parameters are read from `ALL_ARGUMENTS` at startup. If any para
 
 ## Demo page (`/demo`)
 
-Only when `DEMO_ENABLED=true` in `.env`; otherwise every `/demo` path answers 404. It answers only requests from this computer (loopback client and `Host`), because it signs with the bank secrets. Never enable it on a production server.
+Only when `DEMO_ENABLED=true` in `.env`; otherwise every `/demo` path answers 404. It answers only requests from this computer (loopback client and `Host`, and no `X-Forwarded-For`, `Forwarded`, `X-Forwarded-Host` or `X-Real-IP` header, so nothing passed on by a reverse proxy), because it signs with the bank secrets. Never enable it on a production server.
 
 - **Header:** mode (SHADOW / WRITE), the TEST database and server it is connected to.
 - **Flow:** Bank → Matcher → Oracle EBS → GL → Salesforce, lit up step by step for each request. Salesforce is shown for context only; the matcher does not update it.

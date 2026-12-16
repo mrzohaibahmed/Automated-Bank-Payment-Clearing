@@ -32,7 +32,7 @@ class PayloadError(ValueError):
 def parse_json(body: bytes) -> dict[str, Any]:
     try:
         data = json.loads(body.decode("utf-8"), parse_float=Decimal)
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except ValueError as exc:      # bad UTF-8, bad JSON, or an integer too long to read
         raise PayloadError(f"Body is not valid JSON: {exc}") from exc
     if not isinstance(data, dict):
         raise PayloadError("Body must be a JSON object")
@@ -275,4 +275,10 @@ ADAPTERS: dict[str, Callable[[dict, str], BankTxn]] = {
 def to_bank_txn(bank: str, body: bytes) -> BankTxn:
     """Parse an authenticated body for `bank`. Raises PayloadError if it can't."""
     data = parse_json(body)
-    return ADAPTERS[bank](data, body.decode("utf-8"))
+    try:
+        return ADAPTERS[bank](data, body.decode("utf-8"))
+    except PayloadError:
+        raise
+    except (ValueError, TypeError, ArithmeticError) as exc:
+        # e.g. an amount like "1E+40": decimal.InvalidOperation is an ArithmeticError
+        raise PayloadError(f"Payload can't be read: {type(exc).__name__}: {exc}") from exc
