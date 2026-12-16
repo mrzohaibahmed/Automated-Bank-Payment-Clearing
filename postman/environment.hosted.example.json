@@ -1,0 +1,23 @@
+{
+  "id": "7c1e2a4b-9d3f-4b6a-8e2c-1f0a9b8c7d60",
+  "name": "Payment Clearing - HOSTED TEST (MySQL)",
+  "values": [
+    {"key": "base_url", "value": "https://rhombus.global/collections", "type": "default", "enabled": true},
+    {"key": "account_no", "value": "9000000001", "type": "default", "enabled": true},
+    {"key": "account_type", "value": "CD", "type": "default", "enabled": true},
+    {"key": "amount", "value": "1250000.00", "type": "default", "enabled": true},
+    {"key": "cheque_no", "value": "10000001", "type": "default", "enabled": true},
+    {"key": "value_date", "value": "", "type": "default", "enabled": true},
+    {"key": "cleared_amount", "value": "300000.00", "type": "default", "enabled": true},
+    {"key": "cleared_cheque_no", "value": "10000003", "type": "default", "enabled": true},
+    {"key": "cleared_value_date", "value": "", "type": "default", "enabled": true},
+    {"key": "BANK_SECRET_ABL", "value": "", "type": "secret", "enabled": true},
+    {"key": "BANK_SECRET_MCB", "value": "", "type": "secret", "enabled": true},
+    {"key": "BANK_SECRET_UBL", "value": "", "type": "secret", "enabled": true},
+    {"key": "BANK_SECRET_HBL", "value": "", "type": "secret", "enabled": true},
+    {"key": "BANK_SECRET_JS", "value": "", "type": "secret", "enabled": true},
+    {"key": "BANK_SECRET_MEEZAN", "value": "", "type": "secret", "enabled": true},
+    {"key": "BANK_SECRET_BOK", "value": "", "type": "secret", "enabled": true}
+  ],
+  "_postman_variable_scope": "environment"
+}

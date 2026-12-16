@@ -1,0 +1,28 @@
+# HOSTED TEST environment only (cPanel "Setup Python App", Python 3.12, DB_BACKEND=mysql).
+# Every package pinned. No Oracle driver and no web server (Passenger serves the app).
+# Each one is pure Python or ships a prebuilt manylinux wheel for CPython 3.12: nothing is compiled.
+# Install in the cPanel Terminal, inside the app's virtualenv:
+#   pip install --only-binary=:all: -r requirements-hosted.txt
+# Same versions as requirements.txt where shared; the rest are the help desk app's, on the same server.
+
+fastapi==0.168.1
+starlette==1.10.0
+pydantic==2.14.4
+pydantic-core==2.50.5
+annotated-types==0.8.0
+annotated-doc==0.0.7
+typing-extensions==4.16.0
+typing-inspection==0.4.5
+anyio==4.16.0
+idna==3.22
+opentelemetry-api==1.46.1
+
+# WSGI bridge for Passenger (passenger_wsgi.py)
+a2wsgi==1.10.10
+
+# MySQL: PyMySQL is pure Python. cryptography is needed for MySQL 8 "caching_sha2_password" logins
+# without TLS (on localhost); cffi and pycparser are its dependencies.
+PyMySQL==1.2.4
+cryptography==50.0.2
+cffi==2.1.1
+pycparser==3.12

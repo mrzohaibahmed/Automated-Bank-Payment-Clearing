@@ -21,6 +21,8 @@ the matching rules, and answer 200 with a "decision":
 with cash_receipt_id, receipt_number and status_before / status_after.
 Oracle unreachable -> 503, so the bank retries later.
 Nothing is stored in a database: every request and decision is logged (console + daily log file).
+DB_BACKEND=mysql (the hosted test environment, app/store.py) reads and clears test copies of
+the receipts in its own MySQL database instead; this module works the same with either.
 The caller gets only PUBLIC_FIELDS; the matching trace stays in the log.
 """
 
@@ -28,16 +30,18 @@ import logging
 from collections.abc import Callable
 from typing import Any
 
-import oracledb
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
-from . import adapters, db
+from . import adapters
 from .config import BANK_SLUGS, MAX_BODY_BYTES, ConfigError, bank_secret
 from .matching import match
 from .models import BankTxn, SourceDataError
 from .security import AuthError, verify
+from .store import ERRORS as DB_ERRORS
+from .store import LABEL as DB_LABEL
+from .store import db
 
 log = logging.getLogger("matcher.webhooks")
 router = APIRouter()
@@ -85,7 +89,7 @@ def _reject(status: int, bank: str, code: str, detail: str, body: bytes,
     return JSONResponse(status_code=status, content=content)
 
 
-def _answer(txn: BankTxn, s: db.OraSettings, use_id: int | None) -> dict[str, Any]:
+def _answer(txn: BankTxn, s: Any, use_id: int | None) -> dict[str, Any]:
     return {"decision": None, "cash_receipt_id": None, "receipt_number": None,
             "status_before": None, "status_after": None, "candidate_ids": [], "reason": "",
             "bank": txn.bank, "txn_id": txn.txn_id, "txn_type": txn.txn_type,
@@ -154,10 +158,10 @@ def _process(bank: str, body: bytes, timestamp: str | None, signature: str | Non
              txn.txn_type, txn.amount, txn.account_no, txn.value_date, txn.cheque_no, client)
     try:
         result = decide(txn)
-    except (oracledb.Error, ConfigError) as exc:
-        log.error("ORACLE UNAVAILABLE %s %r: %s", txn.bank, txn.txn_id, exc)
+    except (*DB_ERRORS, ConfigError) as exc:
+        log.error("DATABASE UNAVAILABLE (%s) %s %r: %s", DB_LABEL, txn.bank, txn.txn_id, exc)
         return 503, {"status": "unavailable", "bank": txn.bank, "txn_id": txn.txn_id,
-                     "detail": "Oracle EBS TEST could not be read; nothing was decided. "
+                     "detail": f"{DB_LABEL} could not be read; nothing was decided. "
                                "Retry later."}, None
     log.info("DECISION %s %r -> %s receipt=%s (%s -> %s) candidates=%s: %s", txn.bank, txn.txn_id,
              result.get("decision"), result.get("cash_receipt_id"), result.get("status_before"),

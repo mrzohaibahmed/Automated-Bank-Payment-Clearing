@@ -7,6 +7,11 @@ Logs go to the console and to a daily file LOG_DIR/matcher.log (default: logs/ i
 the project folder, kept LOG_KEEP_DAYS days, default 90).
 No API documentation pages (/docs, /redoc, /openapi.json) are served.
 GET /demo (a demo page, see demo.py) exists only when DEMO_ENABLED=true; otherwise it is 404.
+
+DB_BACKEND=mysql (the hosted test environment, see app/store.py and app/db_mysql.py): no Oracle
+at all. It starts only if its own MySQL TEST database is reachable and marked TEST, there is no
+demo page, and every answered webhook is also written to that database's webhook_log table.
+Under Passenger (passenger_wsgi.py) FastAPI's lifespan may not run, so it calls startup() itself.
 """
 
 import logging
@@ -18,9 +23,8 @@ from pathlib import Path
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 
-from . import db, demo
+from . import store, webhooks
 from .config import REPO_ROOT
-from .webhooks import router as webhook_router
 
 LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
 logging.basicConfig(level=logging.INFO, format=LOG_FORMAT)
@@ -42,30 +46,46 @@ def log_to_file() -> Path:
     return path
 
 
-@asynccontextmanager
-async def lifespan(_app: FastAPI):
+db = store.db
+
+
+def startup() -> None:
+    """Log file, then the database (or refuse: the exception is raised). Safe to call again."""
     log.info("Logging to %s", log_to_file())
     try:
         db.start()
     except Exception as exc:
         log.critical("REFUSING TO START: %s", exc)
         raise
-    if demo.enabled():
+    if store.BACKEND == "mysql":
+        if db.record_decision not in webhooks.listeners:
+            webhooks.listeners.append(db.record_decision)
+    elif demo is not None and demo.enabled():
         log.warning("DEMO PAGE ENABLED at /demo (this computer only): it signs requests with the "
                     "bank secrets. Never enable DEMO_ENABLED on a production server.")
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    startup()
     yield
     db.stop()
 
 
 app = FastAPI(title="Payment Clearing Matcher", version="0.6.0", lifespan=lifespan,
               docs_url=None, redoc_url=None, openapi_url=None)
-app.include_router(webhook_router)
-app.include_router(demo.router)
+app.include_router(webhooks.router)
+if store.BACKEND == "oracle":
+    from . import demo
+    app.include_router(demo.router)
+else:
+    demo = None  # the demo page reads Oracle: not part of the hosted test environment
 
 
 @app.get("/health")
 def health() -> JSONResponse:
-    """Up and connected to the TEST database: {"status": "ok"}, else 503. Nothing else is
+    """Up and connected to the TEST database (Oracle, or MySQL with DB_BACKEND=mysql):
+    {"status": "ok"}, else 503. Nothing else is
     disclosed (it needs no signature); the details go to the log. For the database, server
     and mode, run: python -m app.manage check-oracle"""
     try:

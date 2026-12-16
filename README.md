@@ -133,3 +133,16 @@ The tests need no database. They cover:
 - the Postman script (in Node.js, if installed).
 
 All Oracle reads are mocked.
+
+## Hosted test environment (MySQL, no Oracle)
+
+A separate test copy runs at `https://rhombus.global/collections` on the cPanel server, with its own MySQL
+database of test receipts. It is selected by `DB_BACKEND=mysql` (in that server's `.env` only). Without
+`DB_BACKEND`, as on this PC, the app uses Oracle EBS TEST exactly as described above.
+
+- Code: `matcher/app/store.py` picks the backend; `matcher/app/db_mysql.py` is the MySQL one;
+  `matcher/app/manage_mysql.py` has the server commands; `matcher/passenger_wsgi.py` is the cPanel entry point.
+- The hosted copy refuses to start if any `ORA_*` setting is present, and its upload package contains no
+  Oracle code.
+- Build the upload folder with `make-hosted-release.bat`; deploy with `hosting/DEPLOY_HOSTED_TEST.md`.
+- Postman: `postman/environment.hosted.example.json`.
