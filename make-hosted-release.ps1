@@ -5,7 +5,8 @@
 # Output: release\payment-clearing-test\  laid out like the server folder ~/payment-clearing-test:
 #     matcher\passenger_wsgi.py, matcher\requirements-hosted.txt, matcher\app\ (MySQL files only)
 #     setup.sh, run.sh, DEPLOY_HOSTED_TEST.md
-# Never included: Oracle code (app\db.py, app\demo.py, app\manage.py, app\static), tests, .env, logs.
+# Never included: Oracle code (app\db.py, app\demo.py, app\manage.py, the demo page's static files),
+# tests, .env, logs. The MySQL test page (app\testpage.py, static\testpage.*) is included.
 # Nothing is uploaded anywhere: you upload the folder yourself with WinSCP.
 
 $ErrorActionPreference = "Stop"
@@ -30,8 +31,11 @@ if (Test-Path $out) { Remove-Item $out -Recurse -Force }
 $app = Join-Path $out "matcher\app"
 New-Item -ItemType Directory -Force $app | Out-Null
 $files = "__init__.py", "adapters.py", "config.py", "db_mysql.py", "main.py", "manage_mysql.py", "matching.py",
-         "models.py", "money.py", "security.py", "store.py", "webhooks.py", "workdays.py"
+         "models.py", "money.py", "payloads.py", "security.py", "store.py", "testpage.py", "webhooks.py",
+         "workdays.py"
 foreach ($f in $files) { Copy-Item (Join-Path $root "matcher\app\$f") $app }
+New-Item -ItemType Directory -Force (Join-Path $app "static") | Out-Null
+foreach ($f in "testpage.js", "testpage.css") { Copy-Item (Join-Path $root "matcher\app\static\$f") (Join-Path $app "static") }
 Copy-Item (Join-Path $root "matcher\passenger_wsgi.py") (Join-Path $out "matcher")
 Copy-Item (Join-Path $root "matcher\requirements-hosted.txt") (Join-Path $out "matcher")
 Copy-Item (Join-Path $root "hosting\DEPLOY_HOSTED_TEST.md") $out
@@ -42,7 +46,7 @@ foreach ($sh in "setup.sh", "run.sh") {
 }
 
 Step "Checks"
-foreach ($bad in "db.py", "demo.py", "manage.py", "static") {
+foreach ($bad in "db.py", "demo.py", "manage.py", "static\demo.js", "static\demo.css") {
     if (Test-Path (Join-Path $app $bad)) { Fail "app\$bad (Oracle) is in the package." }
 }
 $secretHits = Get-ChildItem $out -Recurse -Force -File | Where-Object { $_.Name -match '^\.env|\.pem$|\.key$' }

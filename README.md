@@ -144,6 +144,8 @@ database of test receipts. It is selected by `DB_BACKEND=mysql` (in that server'
   `matcher/app/manage_mysql.py` has the server commands; `matcher/passenger_wsgi.py` is the cPanel entry point.
 - The hosted copy refuses to start if any `ORA_*` setting is present, and its upload package contains no
   Oracle code.
+- Its tables copy the EBS ones (`ar_cash_receipts_all`, `ar_cash_receipt_history_all`, `ar_distributions_all`,
+  `hz_cust_accounts`, `hz_parties`: same columns and types), filled with made-up data in the EBS format.
 - Build the upload folder with `make-hosted-release.bat`; deploy with `hosting/DEPLOY_HOSTED_TEST.md`.
 - Postman: `postman/environment.hosted.example.json`.
 

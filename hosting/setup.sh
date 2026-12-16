@@ -54,7 +54,10 @@ echo "$URL/health -> $health"
 
 echo
 if [ "$health" = '{"status":"ok"}' ]; then
-    echo "SETUP DONE. Bank secrets for Postman:"
+    echo "SETUP DONE."
+    echo "Test page: $URL/test   (user name: test, password: TEST_PAGE_PASSWORD below)"
+    grep -E '^TEST_PAGE_PASSWORD' "$ROOT/.env" || echo "  (no TEST_PAGE_PASSWORD in .env: add one of 16+ characters to use the page)"
+    echo "Bank secrets for Postman:"
     grep '^BANK_SECRET_' "$ROOT/.env"
 else
     echo "The app did not answer ok. Last log lines:"

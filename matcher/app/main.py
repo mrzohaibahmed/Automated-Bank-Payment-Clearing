@@ -9,8 +9,9 @@ No API documentation pages (/docs, /redoc, /openapi.json) are served.
 GET /demo (a demo page, see demo.py) exists only when DEMO_ENABLED=true; otherwise it is 404.
 
 DB_BACKEND=mysql (the hosted test environment, see app/store.py and app/db_mysql.py): no Oracle
-at all. It starts only if its own MySQL TEST database is reachable and marked TEST, there is no
-demo page, and every answered webhook is also written to that database's webhook_log table.
+at all. It starts only if its own MySQL TEST database is reachable and marked TEST, the Oracle
+demo page is replaced by the test page /test (testpage.py), and every answered webhook is also
+written to that database's webhook_log table.
 Under Passenger (passenger_wsgi.py) FastAPI's lifespan may not run, so it calls startup() itself.
 """
 
@@ -80,6 +81,8 @@ if store.BACKEND == "oracle":
     app.include_router(demo.router)
 else:
     demo = None  # the demo page reads Oracle: not part of the hosted test environment
+    from . import testpage
+    app.include_router(testpage.router)   # {prefix}/test: the MySQL test page
 
 
 @app.get("/health")

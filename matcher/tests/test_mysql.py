@@ -2,10 +2,12 @@
 the webhook log, and that the hosted copy never loads Oracle. No MySQL server is needed: a fake
 connection answers the statements and records what was run."""
 
+import hashlib
+import json
 import os
 import subprocess
 import sys
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
 
@@ -158,6 +160,13 @@ def test_start_without_tables_says_run_setup(env, monkeypatch):
         db_mysql.start()
 
 
+def test_start_refuses_a_database_needing_an_update(env, monkeypatch):
+    conn = FakeConn({**MARKED, "FROM webhook_log LIMIT 0": pymysql.err.OperationalError(1054, "Unknown column")})
+    monkeypatch.setattr(db_mysql, "_open", lambda s: conn)
+    with pytest.raises(ConfigError, match="needs an update"):
+        db_mysql.start()
+
+
 def test_start_ok(env, monkeypatch):
     s = started(env, monkeypatch, FakeConn(dict(MARKED)))
     assert db_mysql.current_settings() is s
@@ -182,7 +191,8 @@ def test_receipts_for_reads_cheque_and_cash(env, monkeypatch):
     assert [(r.payment_mode, r.cheque_no, r.sfdc_id) for r in rs] == [("CHEQUE", "10000001", "a0B123"),
                                                                      ("CASH", None, "a0B123")]
     sql, params = conn.log[-1]
-    assert "%s" in sql and params == ("PKR", "REMITTED", "CLEARED", Decimal("500.00"), 11268)
+    assert "%s" in sql and params == (101, "PKR", "REMITTED", "CLEARED", Decimal("500.00"), 11268)
+    assert "FROM ar_cash_receipts_all cr" in sql and "LEFT JOIN hz_cust_accounts" in sql
 
 
 @pytest.mark.parametrize("bad", [{"status": "REVERSED"}, {"amount": 500.0}, {"amount": Decimal("0.001")},
@@ -193,31 +203,46 @@ def test_unsafe_receipt_rows_raise(bad):
 
 
 # ------------------------------------------------------------ clearing
-def clearing_conn(status="REMITTED", amount="500.00", after=None):
+def clearing_conn(status="REMITTED", amount="500.00", after=None, lines=None):
     current = after if after is not None else [{"cash_receipt_history_id": 77, "status": "CLEARED"}]
+    if lines is None:
+        lines = [{"source_type": "CASH", "amount_dr": Decimal(amount), "amount_cr": None},
+                 {"source_type": "REMITTANCE", "amount_dr": None, "amount_cr": Decimal(amount)}]
     return FakeConn({**MARKED,
-                     "FOR UPDATE": [{"receipt_number": "TS1", "amount": Decimal(amount), "status": status,
-                                     "cash_receipt_history_id": 5}],
-                     "UPDATE ar_cash_receipt_history": (1, None),
-                     "INSERT INTO ar_cash_receipt_history": (1, 77),
-                     "SELECT cash_receipt_history_id, status": current})
+                     "FOR UPDATE": [{"receipt_number": "2099001", "amount": Decimal(amount), "status": status,
+                                     "cash_receipt_history_id": 5, "pay_from_customer": 9200001,
+                                     "customer_site_use_id": 9300001, "account_code_combination_id": 4001}],
+                     "UPDATE ar_cash_receipt_history_all": (1, None),
+                     "INSERT INTO ar_cash_receipt_history_all": (1, 77),
+                     "INSERT INTO ar_distributions_all": (1, 900),
+                     "SELECT cash_receipt_history_id, status": current,
+                     "SELECT source_type": lines})
 
 
-def test_clear_closes_old_row_adds_cleared_and_commits(env, monkeypatch):
+def test_clear_writes_rows_as_ebs_does_and_commits(env, monkeypatch):
     conn = clearing_conn()
     started(env, monkeypatch, conn)
     r = db_mysql.clear_in_ebs(1, date(2026, 12, 16), Decimal("500.00"))
-    assert r == {"cash_receipt_id": 1, "receipt_number": "TS1", "status_before": "REMITTED",
+    assert r == {"cash_receipt_id": 1, "receipt_number": "2099001", "status_before": "REMITTED",
                  "status_after": "CLEARED", "cash_receipt_history_id": 77}
     assert conn.commits == 1
-    insert = next(p for s, p in conn.log if s.startswith("INSERT INTO ar_cash_receipt_history"))
-    assert insert == (1, "CLEARED", date(2026, 12, 16), date(2026, 12, 16), Decimal("500.00"), "MATCHER")
+    sql, params = next((s, p) for s, p in conn.log if s.startswith("UPDATE ar_cash_receipt_history_all"))
+    assert "current_record_flag = NULL" in sql and params[0] == 5002 and params[2] == 5   # EBS: NULL, not 'N'
+    p = next(p for s, p in conn.log if s.startswith("INSERT INTO ar_cash_receipt_history_all"))
+    midnight = datetime(2026, 12, 16)
+    assert p[:8] == (1, "CLEARED", midnight, Decimal("500.00"), "N", midnight, 4002, Decimal("500.00"))
+    assert p[8] == p[10] == 5002 and p[12:] == (5, 101)          # matcher user; previous row 5; org
+    lines = [p for s, p in conn.log if s.startswith("INSERT INTO ar_distributions_all")]
+    assert [(q[0], q[1], q[2], q[3], q[4]) for q in lines] == [
+        (77, "CASH", 4002, Decimal("500.00"), None), (77, "REMITTANCE", 4001, None, Decimal("500.00"))]
+    assert lines[0][-2:] == (9200001, 9300001)
 
 
 @pytest.mark.parametrize("conn_args, message", [
     ({"status": "CLEARED"}, "not REMITTED"),
     ({"amount": "499.99"}, "differs"),
     ({"after": [{"cash_receipt_history_id": 5, "status": "REMITTED"}]}, "exactly one current CLEARED"),
+    ({"lines": [{"source_type": "CASH", "amount_dr": Decimal("500.00"), "amount_cr": None}]}, "Cr REMITTANCE"),
 ])
 def test_clear_refusals_roll_back(env, monkeypatch, conn_args, message):
     conn = clearing_conn(**conn_args)
@@ -304,7 +329,9 @@ def test_record_decision_writes_one_row(env, monkeypatch):
                               "receipt_number": "TS900001", "reason": "Exactly one"})
     sql, params = conn.log[-1]
     assert sql.startswith("INSERT INTO webhook_log") and conn.commits == 1
-    assert params == ("ABL", "T1", 200, "cleared", 900001, "TS900001", "Exactly one", '{"x":1}')
+    assert params[:8] == ("ABL", "T1", 200, "cleared", 900001, "TS900001", "Exactly one", '{"x":1}')
+    assert params[8] == hashlib.sha256(b'{"x":1}').hexdigest()
+    assert json.loads(params[9])["full"]["cash_receipt_id"] == 900001
 
 
 def test_record_rejection(env, monkeypatch):
@@ -313,7 +340,8 @@ def test_record_rejection(env, monkeypatch):
     db_mysql.record_decision("ABL", b"x" * 9000, 401, {"status": "rejected", "code": "BAD_SIGNATURE",
                                                      "detail": "Signature does not match"}, None)
     params = conn.log[-1][1]
-    assert params[1:4] == (None, 401, "BAD_SIGNATURE") and len(params[-1]) == 4000
+    assert params[1:4] == (None, 401, "BAD_SIGNATURE") and len(params[7]) == 4000
+    assert params[8] == hashlib.sha256(b"x" * 9000).hexdigest()   # hash of the whole body
 
 
 # ------------------------------------------------------------ manage_mysql
@@ -334,24 +362,38 @@ def test_setup_refuses_a_database_with_other_tables(env, monkeypatch):
 
 def test_setup_creates_tables_and_marker(env, monkeypatch, capsys):
     monkeypatch.setenv("DB_BACKEND", "mysql")
-    conn = FakeConn({"SHOW TABLES": [{"Tables_in_x": "webhook_log"}]})
+    conn = FakeConn({"SHOW TABLES": [{"Tables_in_x": "webhook_log"}, {"Tables_in_x": "ar_cash_receipts"},
+                                     {"Tables_in_x": "ar_cash_receipt_history"}]})
     monkeypatch.setattr(db_mysql, "_open", lambda s: conn)
     manage_mysql.setup()
-    assert len(conn.sql("CREATE TABLE IF NOT EXISTS")) == 4 and conn.commits == 1
+    assert conn.sql("DROP TABLE") == ["DROP TABLE ar_cash_receipt_history", "DROP TABLE ar_cash_receipts"]
+    created = conn.sql("CREATE TABLE IF NOT EXISTS")
+    assert len(created) == 7 and conn.commits == 1
+    assert all(f"CREATE TABLE IF NOT EXISTS {t} " in "".join(created) for t in db_mysql.RECEIPT_TABLES)
+    assert len(conn.sql("ALTER TABLE webhook_log ADD COLUMN")) == 2      # SHOW COLUMNS found none
     assert ("matcher_meta" in conn.log[-1][0]) and conn.log[-1][1] == ("environment", "TEST")
 
 
 def test_seed_adds_five_receipts_per_account(env, monkeypatch, capsys):
     monkeypatch.setenv("DB_BACKEND", "mysql")
     monkeypatch.setattr(manage_mysql, "today", lambda: date(2026, 12, 16))
-    conn = FakeConn({**MARKED, "SELECT COUNT(*)": [{"n": 0}]})
+    conn = FakeConn({**MARKED, "SELECT COUNT(*)": [{"n": 0}],
+                     "INSERT INTO ar_cash_receipt_history_all": (1, 77), "UPDATE ar_cash": (1, None)})
     monkeypatch.setattr(db_mysql, "_open", lambda s: conn)
     manage_mysql.seed(reset=False)
-    receipts = [p for s, p in conn.log if s.startswith("INSERT INTO ar_cash_receipts ")]
-    history = [p for s, p in conn.log if s.startswith("INSERT INTO ar_cash_receipt_history")]
-    assert len(receipts) == 10 and len(history) == 12 and conn.commits == 1   # 2 accounts; 1 CLEARED each
-    assert {p[7] for p in receipts} == {11268, 11272}
-    assert "900001" in capsys.readouterr().out
+    receipts = [p for s, p in conn.log if s.startswith("INSERT INTO ar_cash_receipts_all ")]
+    history = [p for s, p in conn.log if s.startswith("INSERT INTO ar_cash_receipt_history_all")]
+    lines = [p for s, p in conn.log if s.startswith("INSERT INTO ar_distributions_all")]
+    dealers = [p for s, p in conn.log if s.startswith("INSERT INTO hz_cust_accounts")]
+    # 2 accounts x 5 receipts; 1 CLEARED each (REMITTED + CLEARED rows, 1 + 2 lines)
+    assert (len(receipts), len(history), len(lines), len(dealers), conn.commits) == (10, 12, 14, 2, 1)
+    assert {p[-1] for p in receipts} == {11268, 11272}
+    first = receipts[0]
+    assert first[0] == 90000001 and first[9] == "2099001" and first[10] == datetime(2026, 12, 16)
+    assert first[11] == "TEST TRADERS ABL - 990001" and first[12:14] == ("ALLIED BANK LIMITED", "10000001")
+    assert receipts[2][13] == "2610000003"                     # year prefix + 8 digits, as in EBS
+    assert receipts[1][12:14] == (None, None)                  # cash: no drawee bank, no cheque
+    assert "90000001" in capsys.readouterr().out
 
 
 def test_seed_refuses_when_receipts_exist(env, monkeypatch):

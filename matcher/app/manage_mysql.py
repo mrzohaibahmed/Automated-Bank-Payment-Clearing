@@ -62,7 +62,9 @@ def make_env() -> None:
              "# Test collection accounts (made-up numbers): BANK:ACCOUNT_NUMBER:REMIT_BANK_ACCT_USE_ID",
              f"BANK_ACCOUNTS={TEST_BANK_ACCOUNTS}",
              "# Test bank secrets (new, random; never the real ones). Copy them into Postman.",
-             *[f"{secret_env_name(b)}={secrets.token_hex(32)}" for b in BANK_SLUGS.values()]]
+             *[f"{secret_env_name(b)}={secrets.token_hex(32)}" for b in BANK_SLUGS.values()],
+             "# Password of the test page (https://.../collections/test, user name: test)",
+             f"TEST_PAGE_PASSWORD={secrets.token_urlsafe(18)}"]
     fd = os.open(ENV_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
         f.write("\n".join(lines) + "\n")
@@ -78,13 +80,23 @@ def setup() -> None:
         with conn.cursor() as cur:
             cur.execute("SHOW TABLES")
             tables = {next(iter(r.values())) for r in cur.fetchall()}
-            others = sorted(t for t in tables if t not in db.OUR_TABLES)
+            others = sorted(t for t in tables if t not in db.OUR_TABLES + db.OLD_TABLES)
             if others:
                 raise ConfigError(f"Database {s.database} holds other tables ({', '.join(others[:5])}"
                                   f"{' ...' if len(others) > 5 else ''}): it is not the matcher's own "
                                   "test database. Nothing created.")
+            for old in db.OLD_TABLES:              # the first version's simplified tables
+                if old in tables:
+                    cur.execute(f"DROP TABLE {old}")
+                    print(f"Dropped the old test table {old} (replaced by the EBS-format tables; "
+                          "run seed again)")
             for ddl in db.SCHEMA:
                 cur.execute(ddl)
+            for table, column, ddl in db.UPGRADES:          # tables made by an older version
+                cur.execute(f"SHOW COLUMNS FROM {table} LIKE %s", (column,))
+                if not cur.fetchall():
+                    cur.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+                    print(f"Added column {table}.{column}")
             cur.execute("INSERT INTO matcher_meta (k, v) VALUES (%s, %s) "
                         "ON DUPLICATE KEY UPDATE v = VALUES(v)", db.MARKER)
         conn.commit()
@@ -95,50 +107,88 @@ def setup() -> None:
 
 
 # ------------------------------------------------------------------ seed
-# Per company account: (offset, amount, cheque no or None, final status, what to expect)
+# Per company account: (offset, amount, cheque no shape or None, final status, what to expect).
+# Cheque shapes as EBS holds them in ATTRIBUTE7: 8 digits, or the 2-digit year prefix + 8 digits.
 SCENARIOS = (
-    (1, "1250000.00", "10000001", "REMITTED", "cleared (cheque)"),
+    (1, "1250000.00", "8", "REMITTED", "cleared (cheque)"),
     (2, "480000.00", None, "REMITTED", "cleared (cash, send no cheque number)"),
-    (3, "300000.00", "10000003", "CLEARED", "duplicate (already CLEARED)"),
+    (3, "300000.00", "25+8", "CLEARED", "duplicate (already CLEARED)"),
     (4, "100000.00", None, "REMITTED", "ambiguous (two receipts of this amount)"),
     (5, "100000.00", None, "REMITTED", "ambiguous (two receipts of this amount)"),
 )
+# ATTRIBUTE6 (drawee bank) as EBS spells it
+BANK_NAMES = {"ABL": "ALLIED BANK LIMITED", "MCB": "MCB BANK LIMITED", "UBL": "UNITED BANK LIMITED",
+              "HBL": "HABIB BANK LIMITED", "JS": "JS BANK LIMITED", "MEEZAN": "MEEZAN BANK LTD",
+              "BOK": "THE BANK OF KHYBER"}
+
+
+def dealer(i: int, bank: str) -> dict:
+    """The made-up dealer of the i-th test account (HZ_PARTIES / HZ_CUST_ACCOUNTS)."""
+    return {"party_id": 9100001 + i, "cust_account_id": 9200001 + i, "site_use_id": 9300001 + i,
+            "account_number": str(990001 + i), "name": f"TEST TRADERS {bank}"}
+
+
+def seed_receipts(reset: bool, s=None) -> tuple[date, list[tuple]]:
+    """Add the test dealers and receipts (all dated today) as EBS holds them, after deleting the
+    old ones when reset. Returns (that day, rows of (bank, account, receipt id, amount, cheque,
+    expected decision))."""
+    from . import db_mysql as db
+    s = s or db.current_settings()
+    day, at, user = today(), db.now(), db.SEED_USER_ID
+    rows = []
+    with db.connection("seed") as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) AS n FROM ar_cash_receipts_all")
+            n = cur.fetchone()["n"]
+            if n and not reset:
+                raise ConfigError(f"{n} test receipts already exist. To start again: seed --reset")
+            for table in ("ar_distributions_all", "ar_cash_receipt_history_all", "ar_cash_receipts_all",
+                          "hz_cust_accounts", "hz_parties"):
+                cur.execute(f"DELETE FROM {table}")
+            for i, ((bank, acct), use_id) in enumerate(sorted(s.accounts.items())):
+                d = dealer(i, bank)
+                cur.execute("INSERT INTO hz_parties (party_id, party_number, party_name, party_type, status, "
+                            "created_by, creation_date) VALUES (%s, %s, %s, 'ORGANIZATION', 'A', %s, %s)",
+                            (d["party_id"], str(d["party_id"]), d["name"], user, at))
+                cur.execute("INSERT INTO hz_cust_accounts (cust_account_id, party_id, account_number, "
+                            "creation_date, created_by, status, account_name) VALUES (%s, %s, %s, %s, %s, 'A', %s)",
+                            (d["cust_account_id"], d["party_id"], d["account_number"], at, user, d["name"]))
+                for off, amount_text, shape, status, expect in SCENARIOS:
+                    rid = 90000000 + i * 10 + off
+                    amount = Decimal(amount_text)
+                    cheque = None if shape is None else (f"{10000000 + i * 10 + off}" if shape == "8"
+                                                         else f"{day:%y}{10000000 + i * 10 + off}")
+                    cur.execute(
+                        "INSERT INTO ar_cash_receipts_all (cash_receipt_id, last_updated_by, last_update_date, "
+                        "created_by, creation_date, amount, set_of_books_id, currency_code, pay_from_customer, "
+                        "status, type, receipt_number, receipt_date, comments, attribute_category, attribute6, "
+                        "attribute7, attribute8, customer_site_use_id, deposit_date, receipt_method_id, org_id, "
+                        "remit_bank_acct_use_id) "
+                        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'UNAPP', 'CASH', %s, %s, %s, NULL, %s, %s, "
+                        "NULL, %s, %s, %s, %s, %s)",
+                        (rid, user, at, user, at, amount, db.SET_OF_BOOKS_ID, db.CURRENCY, d["cust_account_id"],
+                         str(2099000 + i * 10 + off), db.midnight(day), f"{d['name']} - {d['account_number']}",
+                         BANK_NAMES.get(bank) if cheque else None, cheque, d["site_use_id"], db.midnight(day),
+                         db.RECEIPT_METHOD_ID, db.ORG_ID, use_id))
+                    remitted = {"cash_receipt_history_id": db.add_history(
+                                    cur, rid, "REMITTED", day, amount, db.REMITTANCE_CCID, user, at, None),
+                                "pay_from_customer": d["cust_account_id"], "customer_site_use_id": d["site_use_id"],
+                                "account_code_combination_id": db.REMITTANCE_CCID}
+                    db.add_distribution(cur, remitted["cash_receipt_history_id"], "REMITTANCE",
+                                        db.REMITTANCE_CCID, amount, None, d["cust_account_id"],
+                                        d["site_use_id"], user, at)
+                    if status == "CLEARED":
+                        db.close_history(cur, remitted["cash_receipt_history_id"], user, at)
+                        db.add_cleared(cur, rid, remitted, day, amount, user, at)
+                    rows.append((bank, acct, rid, amount_text, cheque or "", expect))
+        conn.commit()
+    return day, rows
 
 
 def seed(reset: bool) -> None:
     db = _db()
     s = db.start()
-    day = today()
-    rows = []
-    with db.connection("seed") as conn:
-        with conn.cursor() as cur:
-            cur.execute("SELECT COUNT(*) AS n FROM ar_cash_receipts")
-            n = cur.fetchone()["n"]
-            if n and not reset:
-                raise ConfigError(f"{n} test receipts already exist. To start again: seed --reset")
-            cur.execute("DELETE FROM ar_cash_receipt_history")
-            cur.execute("DELETE FROM ar_cash_receipts")
-            for i, ((bank, acct), use_id) in enumerate(sorted(s.accounts.items())):
-                for off, amount, cheque, status, expect in SCENARIOS:
-                    rid = 900000 + i * 10 + off
-                    cur.execute(
-                        "INSERT INTO ar_cash_receipts (cash_receipt_id, receipt_number, customer_account, "
-                        "customer_name, amount, currency_code, receipt_date, deposit_date, "
-                        "remit_bank_acct_use_id, attribute7, attribute8, comments) "
-                        "VALUES (%s, %s, %s, %s, %s, 'PKR', %s, %s, %s, %s, %s, %s)",
-                        (rid, f"TS{rid}", f"D{1000 + i}", f"Test Dealer {bank}", Decimal(amount), day, day,
-                         use_id, cheque, None if cheque else "ONLINE CASH DEPOSIT", "Hosted test receipt"))
-                    cur.execute("INSERT INTO ar_cash_receipt_history (cash_receipt_id, status, "
-                                "current_record_flag, trx_date, gl_date, amount, created_by) "
-                                "VALUES (%s, 'REMITTED', %s, %s, %s, %s, 'SEED')",
-                                (rid, "Y" if status == "REMITTED" else "N", day, day, Decimal(amount)))
-                    if status == "CLEARED":
-                        cur.execute("INSERT INTO ar_cash_receipt_history (cash_receipt_id, status, "
-                                    "current_record_flag, trx_date, gl_date, amount, created_by) "
-                                    "VALUES (%s, 'CLEARED', 'Y', %s, %s, %s, 'SEED')",
-                                    (rid, day, day, Decimal(amount)))
-                    rows.append((bank, acct, rid, amount, cheque or "", expect))
-        conn.commit()
+    day, rows = seed_receipts(reset, s)
     print(f"{len(rows)} test receipts added, all dated {day} (deposit date = receipt date).\n")
     print("Postman: set these in the environment, then send that bank's credit request.")
     print(f"value_date = {day} for every row (the bank's value date must be within 3 working days).\n")
@@ -159,8 +209,9 @@ def status() -> None:
             hooks = list(cur.fetchall())
     print(f"{len(receipts)} test receipts:")
     for r in receipts:
-        print(f"  {r['cash_receipt_id']}  {r['receipt_number']:10} use id {r['remit_bank_acct_use_id']:<6} "
-              f"{r['amount']:>12}  cheque {r['cheque_no'] or '-':10} {r['deposit_date']}  {r['status']}")
+        print(f"  {r['cash_receipt_id']}  {r['receipt_number'] or '-':10} use id {r['remit_bank_acct_use_id']:<6} "
+              f"{r['amount']:>12}  cheque {r['cheque_no'] or '-':10} {r['deposit_date']:%Y-%m-%d}  {r['status']}  "
+              f"{r['customer_account'] or ''} {r['customer_name'] or ''}")
     print(f"\nLast {len(hooks)} webhooks (newest first):")
     for h in hooks:
         print(f"  {h['received_at']}  {h['bank']:6} {h['txn_id'] or '-':24} {h['http_status']}  "

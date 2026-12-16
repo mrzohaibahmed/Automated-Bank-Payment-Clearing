@@ -4,7 +4,7 @@
 #     bash ~/payment-clearing-test/run.sh reset      fresh test receipts dated today
 #     bash ~/payment-clearing-test/run.sh restart    restart the app (after uploading an update)
 #     bash ~/payment-clearing-test/run.sh log        last lines of the app log
-#     bash ~/payment-clearing-test/run.sh secrets    the bank secrets for Postman
+#     bash ~/payment-clearing-test/run.sh secrets    the bank secrets for Postman + the test page password
 set -eo pipefail
 
 ROOT="$HOME/payment-clearing-test"
@@ -21,6 +21,6 @@ case "$1" in
              sleep 3
              echo "health: $(curl -s https://rhombus.global/collections/health)" ;;
     log)     tail -n 40 "$ROOT/logs/matcher.log" ;;
-    secrets) grep '^BANK_SECRET_' "$ROOT/.env" ;;
+    secrets) grep -E '^(BANK_SECRET_|TEST_PAGE_PASSWORD)' "$ROOT/.env" ;;
     *)       sed -n '2,7p' "$0" | sed 's/^# //'; exit 2 ;;
 esac

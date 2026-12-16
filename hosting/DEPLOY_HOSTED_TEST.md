@@ -75,13 +75,19 @@ What each test receipt should give is printed by `seed`. Per bank account:
 |---|---|---|
 | 1250000.00 | 10000001 | `cleared` |
 | 480000.00 | (empty) | `cleared` (cash) |
-| 300000.00 | 10000003 | `duplicate` (already CLEARED) |
+| 300000.00 | 2610000003 (the year's 2 digits + 10000003, as EBS often holds it) | `duplicate` (already CLEARED) |
 | 100000.00 | (empty) | `ambiguous` (two receipts) |
 
 Also try: **Case - wrong amount** → `no_match`, **Case - bad signature** → 401, **Case - returned cheque**
 → `reversal_needed`.
 
 Every webhook is also stored in the `webhook_log` table (cPanel → phpMyAdmin).
+
+The receipt tables have the EBS names, columns and types (`ar_cash_receipts_all`,
+`ar_cash_receipt_history_all`, `ar_distributions_all`, `hz_cust_accounts`, `hz_parties`), and a clear writes
+the rows the way EBS does: the REMITTED row's `current_record_flag` becomes NULL, a CLEARED row points back to
+it, with a Dr CASH and a Cr REMITTANCE line. All ids and values are made up (org 101, users 5001 cashier /
+5002 matcher, receipts 90000001 and up, receipt numbers 2099xxx, dealer codes 99000x).
 
 ## 6. Updating
 

@@ -14,7 +14,7 @@ from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
 
 HERE = Path(__file__).resolve().parent
 MATCHER = HERE.parent / "matcher"
-PORT = 8001
+PORT = int(os.environ.get("LOCAL_TEST_PORT") or 8001)
 
 os.environ["MATCHER_ENV_FILE"] = str(HERE / ".env")
 if not (HERE / ".env").exists():
@@ -26,9 +26,19 @@ import passenger_wsgi  # noqa: E402
 
 class Server(ThreadingMixIn, WSGIServer):
     daemon_threads = True
+    # On Windows, address reuse lets a second server bind the same port, and requests then go to
+    # either one (e.g. an old copy still running). Off: a second copy fails with "port in use".
+    allow_reuse_address = False
 
 
 class Handler(WSGIRequestHandler):
+    def get_environ(self):
+        # wsgiref leaves out REMOTE_PORT, and without it a2wsgi passes no client address at all
+        # (Passenger sets it). The test page needs the address to know a request is from this computer.
+        environ = super().get_environ()
+        environ["REMOTE_PORT"] = str(self.client_address[1])
+        return environ
+
     def log_message(self, format, *args):  # noqa: A002  (one short line per request)
         sys.stderr.write(f"{self.log_date_time_string()} {format % args}\n")
 
