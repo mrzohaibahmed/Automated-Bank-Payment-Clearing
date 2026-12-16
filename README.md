@@ -146,3 +146,17 @@ database of test receipts. It is selected by `DB_BACKEND=mysql` (in that server'
   Oracle code.
 - Build the upload folder with `make-hosted-release.bat`; deploy with `hosting/DEPLOY_HOSTED_TEST.md`.
 - Postman: `postman/environment.hosted.example.json`.
+
+### Local copy of the hosted test (before deploying)
+
+Runs the hosted version on this PC, against a separate `matcher_test` database on the local MariaDB (the
+help desk's database is not touched), through the same `passenger_wsgi.py` as the server. Your Oracle `.env`
+is not read: the settings are in `local-test/.env`.
+
+| | |
+|---|---|
+| `setup-local-test.bat` | once: database + user, `local-test/.env` with test secrets, tables, test receipts |
+| `start-local-test.bat` / `stop-local-test.bat` | `http://127.0.0.1:8001/collections` (the Oracle server on 8000 can run at the same time) |
+| `local-test\run.bat status` / `reset` / `secrets` / `log` | receipts + last webhooks / fresh receipts / Postman secrets / app log |
+
+Postman: import `postman/environment.local-test.example.json`, set `value_date` to today and paste the secrets.

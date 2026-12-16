@@ -8,7 +8,9 @@ import os
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-ENV_FILE = REPO_ROOT / ".env"
+# MATCHER_ENV_FILE: another settings file instead of .env (the local MySQL test uses local-test/.env,
+# so the Oracle .env is never read there). Not set: .env as always.
+ENV_FILE = Path(os.environ.get("MATCHER_ENV_FILE") or REPO_ROOT / ".env")
 
 # Path segment in /webhooks/{bank} -> bank code used everywhere else
 BANK_SLUGS = {"abl": "ABL", "mcb": "MCB", "ubl": "UBL", "hbl": "HBL", "js": "JS", "meezan": "MEEZAN", "bok": "BOK"}
