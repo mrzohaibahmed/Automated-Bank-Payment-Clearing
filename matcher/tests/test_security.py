@@ -200,3 +200,20 @@ def test_health_discloses_nothing(client, monkeypatch, caplog):
     r = client.get("/health")
     assert (r.status_code, r.json()) == (503, {"status": "degraded"})
     assert any("ORA-12541" in rec.getMessage() for rec in caplog.records)
+
+
+def test_signed_absurd_amount_is_400_not_500(client, caplog, oracle_calls, bank_secrets):
+    body = VALID_ABL.replace(b'"750000.00"', b'"1E+40"')
+    r = post(client, "abl", body, bank_secrets["ABL"])
+    assert (r.status_code, r.json()["code"]) == (400, "BAD_PAYLOAD")
+    assert_rejected_and_not_matched(caplog, oracle_calls, "BAD_PAYLOAD")
+
+
+def test_signed_fields_cannot_forge_a_log_line(client, caplog, oracle_calls, bank_secrets):
+    import logging
+    body = VALID_ABL.replace(b'"ABL-DS-55101"', b'"ABL-1\\nFAKE DECISION"')
+    with caplog.at_level(logging.INFO, logger="matcher.webhooks"):
+        r = post(client, "abl", body, bank_secrets["ABL"])
+    assert r.status_code == 200
+    received = [m for m in caplog.messages if m.startswith("RECEIVED")]
+    assert received and all("\n" not in m for m in received) and "FAKE" in received[-1]

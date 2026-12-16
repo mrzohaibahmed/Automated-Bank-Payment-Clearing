@@ -551,7 +551,7 @@ def test_the_bank_gets_only_the_public_fields(env, monkeypatch, client, bank_sec
     assert set(r) == {"decision", "cash_receipt_id", "receipt_number", "status_before", "status_after",
                       "candidate_ids", "reason", "txn_id"}
     assert r["decision"] == "ambiguous" and r["txn_id"] == "ABL-1"
-    assert any(m.startswith("TRACE ABL ABL-1") and "[1, 2]" in m for m in caplog.messages)
+    assert any(m.startswith("TRACE ABL 'ABL-1'") and "[1, 2]" in m for m in caplog.messages)
 
 
 def test_no_api_documentation_pages(client):
@@ -654,8 +654,8 @@ def test_every_request_and_decision_is_logged_to_the_console(env, monkeypatch, c
     Flow(monkeypatch, db.settings(), [receipt(1, "100.00")])
     post(client, bank_secrets)
     msgs = [r.getMessage() for r in caplog.records]
-    assert any(m.startswith("RECEIVED ABL ABL-1") for m in msgs)
-    assert any(m.startswith("DECISION ABL ABL-1 -> would_clear receipt=1") for m in msgs)
+    assert any(m.startswith("RECEIVED ABL 'ABL-1'") for m in msgs)
+    assert any(m.startswith("DECISION ABL 'ABL-1' -> would_clear receipt=1") for m in msgs)
     assert not any("pw-not-shown" in m for m in msgs)
 
 

@@ -223,6 +223,17 @@ def test_demo_is_404_except_from_this_computer(ora, ip, host):
     assert c.post("/demo/api/sign", json={"bank": "ABL"}).status_code == 404
 
 
+@pytest.mark.parametrize("header", ["X-Forwarded-For", "Forwarded", "X-Forwarded-Host", "X-Real-IP"])
+def test_demo_is_404_through_a_reverse_proxy_on_this_computer(ora, header):
+    """A proxy on the same server connects from loopback and may pass Host: 127.0.0.1."""
+    c = as_client("127.0.0.1", "127.0.0.1:8000")
+    h = {header: "for=203.0.113.9" if header == "Forwarded" else "203.0.113.9"}
+    for path in PATHS:
+        assert c.get(path, headers=h).status_code == 404, path
+    assert c.post("/demo/api/sign", json={"bank": "ABL"}, headers=h).status_code == 404
+    assert c.get("/demo").status_code == 200                # same client, no proxy header
+
+
 @pytest.mark.parametrize("host", ["localhost:8000", "127.0.0.1"])
 def test_loopback_host_names_are_accepted(ora, host):
     assert as_client("127.0.0.1", host).get("/demo").status_code == 200

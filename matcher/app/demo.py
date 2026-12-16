@@ -62,6 +62,9 @@ SCENARIOS = {
 }
 SLUG_OF = {code: slug for slug, code in BANK_SLUGS.items()}
 _LOOPBACK = {"127.0.0.1", "::1", "localhost"}
+# A request through a reverse proxy on this computer also arrives from loopback. These headers
+# mean it was forwarded from somewhere else, so the demo refuses it whatever it claims.
+_FORWARDED_HEADERS = ("forwarded", "x-forwarded-for", "x-forwarded-host", "x-real-ip")
 _STATIC = Path(__file__).parent / "static"
 _CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
         "img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
@@ -80,10 +83,11 @@ def _host_name(host_header: str) -> str:
 
 
 def _guard(request: Request) -> None:
-    """404 unless the demo is on and the request is from this computer."""
+    """404 unless the demo is on and the request is from this computer (not via a proxy)."""
     client = request.client.host if request.client else ""
     if not enabled() or client not in _LOOPBACK \
-            or _host_name(request.headers.get("host", "")) not in _LOOPBACK:
+            or _host_name(request.headers.get("host", "")) not in _LOOPBACK \
+            or any(h in request.headers for h in _FORWARDED_HEADERS):
         raise HTTPException(status_code=404, detail="Not Found")
 
 
