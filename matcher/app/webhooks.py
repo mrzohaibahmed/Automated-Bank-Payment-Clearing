@@ -47,6 +47,13 @@ _MAX_LOGGED_BODY = 500
 # outputs) stays in the log only, so other receipts' ids never leave the server.
 PUBLIC_FIELDS = ("decision", "cash_receipt_id", "receipt_number", "status_before", "status_after",
                  "candidate_ids", "reason", "txn_id")
+# For these decisions the internal reason can hold Oracle error text or receipt data: the bank
+# gets a fixed reason instead; the full one is in the log (and on the demo page).
+PUBLIC_REASONS = {
+    "clear_failed": "Clearing failed and was rolled back; EBS is unchanged. Finance will review.",
+    "source_data_problem": "EBS receipts could not be read safely, so nothing was decided. "
+                           "Finance will review.",
+}
 
 
 # In-process observers of each answered request (the demo page's session log). Called with
@@ -67,7 +74,7 @@ def _notify(bank: str, body: bytes, status: int, answer: dict[str, Any],
 
 def _rejected(status: int, bank: str, code: str, detail: str, body: bytes,
               client: str | None) -> tuple[int, dict[str, Any]]:
-    log.warning("REJECTED bank=%s code=%s client=%s: %s | body=%r", bank[:20], code, client, detail,
+    log.warning("REJECTED bank=%r code=%s client=%s: %s | body=%r", bank[:20], code, client, detail,
                 body[:_MAX_LOGGED_BODY].decode("utf-8", "replace"))
     return status, {"status": "rejected", "code": code, "detail": detail}
 
@@ -159,7 +166,26 @@ def _process(bank: str, body: bytes, timestamp: str | None, signature: str | Non
         log.info("TRACE %s %s use_id=%s mode=%s ebs=%s: %s", txn.bank, txn.txn_id,
                  result.get("remit_bank_acct_use_id"), result.get("mode"), result.get("ebs"),
                  " | ".join(f"{t['step']}: {t['remaining']}" for t in result["trace"]))
-    return 200, {k: result.get(k) for k in PUBLIC_FIELDS}, result
+    answer = {k: result.get(k) for k in PUBLIC_FIELDS}
+    if answer["decision"] in PUBLIC_REASONS:
+        answer["reason"] = PUBLIC_REASONS[answer["decision"]]
+    return 200, answer, result
+
+
+async def _read_body(request: Request) -> bytes | None:
+    """The body, or None as soon as it is over MAX_BODY_BYTES (never read further). Chunked
+    bodies have no Content-Length, so the limit is enforced while reading, not only up front."""
+    declared = request.headers.get("content-length")
+    if declared and declared.isdigit() and int(declared) > MAX_BODY_BYTES:
+        return None
+    chunks: list[bytes] = []
+    size = 0
+    async for chunk in request.stream():
+        size += len(chunk)
+        if size > MAX_BODY_BYTES:
+            return None
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 @router.post("/webhooks/{bank_slug}")
@@ -167,15 +193,11 @@ async def receive(bank_slug: str, request: Request) -> JSONResponse:
     client = request.client.host if request.client else None
 
     bank = BANK_SLUGS.get(bank_slug.lower())
+    body = await _read_body(request)
     if bank is None:
-        body = await request.body()
-        return _reject(404, bank_slug, "UNKNOWN_BANK", f"Unknown bank {bank_slug[:20]!r}", body, client)
-
-    declared = request.headers.get("content-length")
-    if declared and declared.isdigit() and int(declared) > MAX_BODY_BYTES:
-        return _reject(413, bank, "TOO_LARGE", f"Body over {MAX_BODY_BYTES} bytes", b"", client)
-    body = await request.body()
-    if len(body) > MAX_BODY_BYTES:
+        return _reject(404, bank_slug, "UNKNOWN_BANK", f"Unknown bank {bank_slug[:20]!r}",
+                       body or b"", client)
+    if body is None:
         return _reject(413, bank, "TOO_LARGE", f"Body over {MAX_BODY_BYTES} bytes", b"", client)
 
     # Oracle work (and the wait for the clearing program) runs in a worker thread.

@@ -6,6 +6,7 @@ ARP_CASHBOOK.clear's parameters are chosen from ALL_ARGUMENTS, the lock / re-che
 clear / re-read / commit-or-rollback sequence, and what each outcome answers.
 """
 
+import logging
 import re
 import time
 from contextlib import contextmanager
@@ -15,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from app import db
+from app import db, webhooks
 from app.config import ConfigError
 from app.models import SourceDataError
 from app.security import sign
@@ -595,7 +596,22 @@ def test_clear_failure_is_reported_with_status(env, monkeypatch, client, bank_se
                             {"status_before": "REMITTED", "status_after": "REMITTED"})
     monkeypatch.setattr(db, "clear_in_ebs", fail)
     r = post(client, bank_secrets).json()
-    assert (r["decision"], r["status_after"]) == ("clear_failed", "REMITTED") and "locked" in r["reason"]
+    assert (r["decision"], r["status_after"]) == ("clear_failed", "REMITTED")
+    assert r["reason"] == webhooks.PUBLIC_REASONS["clear_failed"]    # the bank gets no Oracle text
+
+
+def test_clear_failure_detail_stays_in_the_log(env, monkeypatch, client, bank_secrets, caplog):
+    env(**WRITE_ENV)
+    Flow(monkeypatch, db.settings(), [receipt(1, "100.00")])
+
+    def fail(rid, vd, amount):
+        raise db.ClearError("ORA-20001: secret internal detail; rolled back",
+                            {"status_before": "REMITTED", "status_after": "REMITTED"})
+    monkeypatch.setattr(db, "clear_in_ebs", fail)
+    with caplog.at_level(logging.INFO, logger="matcher.webhooks"):
+        r = post(client, bank_secrets)
+    assert "ORA-20001" not in r.text
+    assert any("ORA-20001" in rec.getMessage() for rec in caplog.records)
 
 
 def test_account_not_in_bank_accounts_reads_nothing(env, monkeypatch, client, bank_secrets):
@@ -624,6 +640,7 @@ def test_unreadable_receipt_decides_nothing(env, monkeypatch, client, bank_secre
     monkeypatch.setattr(db, "receipts_for", bad)
     r = post(client, bank_secrets).json()
     assert r["decision"] == "source_data_problem" and f.cleared == []
+    assert "deposit_date" not in r["reason"]
 
 
 def test_oracle_not_connected_is_503_so_the_bank_retries(env, client, bank_secrets):

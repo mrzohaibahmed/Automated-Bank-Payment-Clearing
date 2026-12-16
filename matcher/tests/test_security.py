@@ -166,4 +166,37 @@ def test_signed_but_unreadable_payload_is_rejected(client, caplog, oracle_calls,
 def test_rejection_logs_the_raw_body(client, caplog, oracle_calls):
     post(client, "abl", VALID_ABL, b"wrong-secret-wrong-secret-wrong!")
     line = [r.getMessage() for r in caplog.records if "REJECTED" in r.getMessage()][-1]
-    assert "bank=ABL" in line and "ABL-DS-55101" in line
+    assert "bank='ABL'" in line and "ABL-DS-55101" in line
+
+
+def test_chunked_oversized_body_is_rejected_without_reading_it_all(client, caplog, oracle_calls,
+                                                                   bank_secrets):
+    """No Content-Length (chunked): the limit is enforced while reading."""
+    def chunks():
+        for _ in range(MAX_BODY_BYTES // 1024 + 2):
+            yield b"a" * 1024
+    r = client.post("/webhooks/abl", content=chunks(), headers={"X-Timestamp": "1"})
+    assert (r.status_code, r.json()["code"]) == (413, "TOO_LARGE")
+    assert_rejected_and_not_matched(caplog, oracle_calls, "TOO_LARGE")
+
+
+def test_unknown_bank_with_oversized_body_is_still_404(client, caplog, oracle_calls):
+    r = client.post("/webhooks/scb", content=b"a" * (MAX_BODY_BYTES + 1))
+    assert (r.status_code, r.json()["code"]) == (404, "UNKNOWN_BANK")
+
+
+def test_bank_name_in_the_path_cannot_forge_a_log_line(client, caplog, oracle_calls):
+    client.post("/webhooks/x%0AFAKE%20DECISION", content=b"{}")
+    lines = [r.getMessage() for r in caplog.records if "REJECTED" in r.getMessage()]
+    assert lines and all("\n" not in m for m in lines) and "FAKE" in lines[-1]
+
+
+def test_health_discloses_nothing(client, monkeypatch, caplog):
+    from app import db
+
+    def down():
+        raise RuntimeError("ORA-12541: no listener at ebstest-db.company.local:1521")
+    monkeypatch.setattr(db, "current_settings", down)
+    r = client.get("/health")
+    assert (r.status_code, r.json()) == (503, {"status": "degraded"})
+    assert any("ORA-12541" in rec.getMessage() for rec in caplog.records)

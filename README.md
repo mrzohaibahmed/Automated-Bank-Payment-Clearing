@@ -26,7 +26,7 @@ logged to the server console and to a daily file `logs/matcher.log` (set `LOG_DI
 
 ## Answers (HTTP 200 unless noted)
 
-Every answer has exactly `decision`, `cash_receipt_id`, `receipt_number`, `status_before`, `status_after`, `candidate_ids`, `reason` and `txn_id`. The matching trace (every step and the receipts left after it) is written to the log only.
+Every answer has exactly `decision`, `cash_receipt_id`, `receipt_number`, `status_before`, `status_after`, `candidate_ids`, `reason` and `txn_id`. The matching trace (every step and the receipts left after it) is written to the log only. For `clear_failed` and `source_data_problem` the bank gets a fixed `reason`; the detailed one (Oracle error, receipt data) is in the log only.
 
 | decision | meaning | EBS changed? |
 |---|---|---|
@@ -97,7 +97,7 @@ Fill in `.env` (layout in `.env.example`):
 Double-click `start.bat`, or run `python -m uvicorn app.main:app --port 8000` in `matcher`.
 
 - **Refusal to start:** the server refuses to start if a setting is wrong, Oracle is unreachable, or `ORA_DSN` isn't the `ORA_TEST_DB_NAME` database on the `ORA_TEST_SERVER_HOST` server.
-- **Status:** `GET /health` returns the database and the mode.
+- **Status:** `GET /health` answers `{"status": "ok"}`, or 503 `{"status": "degraded"}` (the reason is logged). Database, server and mode: `check-oracle`.
 - **Stop:** double-click `stop.bat`.
 
 ## Postman

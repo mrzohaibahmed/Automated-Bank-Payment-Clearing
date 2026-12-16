@@ -65,13 +65,14 @@ app.include_router(demo.router)
 
 @app.get("/health")
 def health() -> JSONResponse:
-    """Up, connected to the TEST database, and which mode."""
+    """Up and connected to the TEST database: {"status": "ok"}, else 503. Nothing else is
+    disclosed (it needs no signature); the details go to the log. For the database, server
+    and mode, run: python -m app.manage check-oracle"""
     try:
         s = db.current_settings()
         with db.connection() as conn:
-            names = db.check_test_database(conn, s)
-        return JSONResponse({"status": "ok", "database": names[0], "container": names[1],
-                             "server": names[2],
-                             "org_id": s.org_id, "mode": s.mode})
+            db.check_test_database(conn, s)
+        return JSONResponse({"status": "ok"})
     except Exception as exc:  # report, don't crash
-        return JSONResponse(status_code=503, content={"status": "degraded", "error": str(exc)})
+        log.error("HEALTH CHECK FAILED: %s", exc)
+        return JSONResponse(status_code=503, content={"status": "degraded"})
