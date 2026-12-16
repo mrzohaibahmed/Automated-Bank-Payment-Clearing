@@ -1,150 +1,138 @@
-"""Matching engine: pure functions, no database access.
+"""Matching rules: pure functions, no database access.
 
-The safety rule: a collection is cleared only when EXACTLY ONE REMITTED record
-survives every rule. Anything else is a review item with a reason.
+The safety rule: a receipt is cleared only when EXACTLY ONE REMITTED receipt
+survives every rule, and no already-CLEARED receipt does. Anything else is
+answered without changing EBS.
+
+The bank account is identified by REMIT_BANK_ACCT_USE_ID: BANK_ACCOUNTS in .env
+maps each company account number to it. Rules, in order, applied to REMITTED and
+CLEARED receipts alike:
+  1. same REMIT_BANK_ACCT_USE_ID and exactly equal amount
+  2. cheque number: if the bank sends one, the receipt must be a cheque with
+     that number (ATTRIBUTE7), compared as letters and digits only, ignoring case,
+     spaces, dashes and leading zeros
+  3. bank value date within 3 working days of the receipt's DEPOSIT_DATE
+Duplicates: a CLEARED receipt with the same account, amount and cheque number is
+the same payment already cleared, whatever its date. Without a cheque number a
+CLEARED receipt only counts if it also passes the date rule (otherwise every cash
+payment of a common amount would look like an old one).
+Then: 1 REMITTED + 0 CLEARED -> match; 0 REMITTED + CLEARED -> duplicate;
+none -> no_match; anything else -> ambiguous.
+
+A returned cheque is never cleared or reversed: the answer is reversal_needed,
+with the receipts it may belong to (same account, amount and cheque number).
 """
 
 from collections.abc import Callable, Iterable, Sequence
 from datetime import date
 
-from .models import BankTxn, Collection, Decision
+from .models import CLEARED, REMITTED, BankTxn, Receipt, Verdict
 from .workdays import DEFAULT_HOLIDAYS, within_working_days
 
 VALUE_DATE_WINDOW_WORKING_DAYS = 3
 
-Step = tuple[str, tuple[str, ...]]
+Step = tuple[str, tuple[int, ...]]
 
 
-def _ids(cols: Sequence[Collection]) -> tuple[str, ...]:
-    return tuple(c.col_no for c in cols)
+def _ids(rs: Sequence[Receipt]) -> tuple[int, ...]:
+    return tuple(r.cash_receipt_id for r in rs)
 
 
-def _filter(name: str, cols: list[Collection], keep: Callable[[Collection], bool],
-            trace: list[Step]) -> list[Collection]:
-    out = [c for c in cols if keep(c)]
+def _filter(name: str, rs: list[Receipt], keep: Callable[[Receipt], bool],
+            trace: list[Step]) -> list[Receipt]:
+    out = [r for r in rs if keep(r)]
     trace.append((name, _ids(out)))
     return out
 
 
-def match_credit(txn: BankTxn, records: Iterable[Collection],
-                 holidays: Iterable[date] = DEFAULT_HOLIDAYS) -> Decision:
-    """Decide what to do with a CREDIT.
+def cheque_key(cheque: str | None) -> str:
+    """How cheque numbers are compared: letters and digits only, upper case, leading zeros
+    removed. So "000000004668487" = "4668487" and "25 07209265" = "2507209265"."""
+    return "".join(ch for ch in (cheque or "").upper() if ch.isalnum()).lstrip("0")
 
-    `records` may be any collections for the account (any status); the engine
-    applies every rule itself, so the database query can stay simple.
+
+def _cheque_rule(txn: BankTxn, rs: list[Receipt], trace: list[Step]) -> list[Receipt]:
+    if txn.cheque_no is None:
+        trace.append(("same cheque no (bank sent none; step skipped)", _ids(rs)))
+        return rs
+    want = cheque_key(txn.cheque_no)
+    return _filter("same cheque no", rs,
+                   lambda r: bool(want) and r.payment_mode == "CHEQUE" and cheque_key(r.cheque_no) == want,
+                   trace)
+
+
+def match(txn: BankTxn, receipts: Iterable[Receipt], use_id: int | None,
+          holidays: Iterable[date] = DEFAULT_HOLIDAYS) -> Verdict:
+    """Decide for one bank transaction.
+
+    use_id: the REMIT_BANK_ACCT_USE_ID that BANK_ACCOUNTS gives for the txn's bank and
+    account (None: not a company account). `receipts` may be any REMITTED/CLEARED
+    receipts: every rule is applied here, so the Oracle query can stay simple.
     """
-    if txn.txn_type != "CREDIT":
-        raise ValueError("match_credit only handles CREDIT transactions")
     hol = frozenset(holidays)
     trace: list[Step] = []
 
-    def review(code: str, detail: str, cands: Sequence[Collection] = (),
-               col_no: str | None = None) -> Decision:
-        return Decision("REVIEW", code, detail, col_no=col_no,
-                        candidates=_ids(cands), trace=tuple(trace))
+    def verdict(status: str, reason: str, cands: Sequence[Receipt] = (),
+                receipt: Receipt | None = None) -> Verdict:
+        return Verdict(status, reason, receipt, tuple(cands), tuple(trace))
 
+    if use_id is None:
+        return verdict("no_match", f"{txn.bank} account {txn.account_no} is not in BANK_ACCOUNTS "
+                                   "(not a company collection account)")
     if txn.currency != "PKR":
-        return review("CURRENCY_NOT_PKR", f"Currency {txn.currency!r}; only PKR is auto-cleared")
-    if txn.account_type is None:
-        return review("MISSING_ACCOUNT_TYPE", "Bank did not say whether the account is CD or PLS")
+        return verdict("no_match", f"Currency {txn.currency!r}: only PKR is matched")
 
-    # 1. Candidates: REMITTED, same bank + account + account type, exactly equal amount
-    cands = list(records)
-    cands = _filter("status REMITTED", cands, lambda c: c.status == "REMITTED", trace)
-    cands = _filter("same bank and account", cands,
-                    lambda c: c.remit_bank == txn.bank and c.remit_account == txn.account_no, trace)
-    cands = _filter("same account type", cands, lambda c: c.account_type == txn.account_type, trace)
-    cands = _filter("exact amount", cands, lambda c: c.amount == txn.amount, trace)
-    if not cands:
-        return review("NO_MATCH",
-                      f"No REMITTED record for {txn.bank} {txn.account_no} ({txn.account_type}) "
-                      f"with amount exactly {txn.amount}")
+    rs = [r for r in receipts if r.status in (REMITTED, CLEARED)]
+    rs = _filter(f"same bank account (use id {use_id})", rs,
+                 lambda r: r.remit_bank_acct_use_id == use_id, trace)
+    rs = _filter("exact amount", rs, lambda r: r.amount == txn.amount, trace)
 
-    # 2. bank_ref == txn_id: positive evidence. If any candidate carries this bank
-    #    reference, keep only those; if none does, the step removes nobody.
-    if any(c.bank_ref == txn.txn_id for c in cands):
-        cands = _filter("bank_ref = txn_id", cands, lambda c: c.bank_ref == txn.txn_id, trace)
-    else:
-        trace.append(("bank_ref = txn_id (no candidate has it; step skipped)", _ids(cands)))
+    if txn.txn_type == "RETURN":
+        rs = _cheque_rule(txn, rs, trace)
+        found = ("; it may belong to " + ", ".join(f"{r.cash_receipt_id} ({r.receipt_number}, "
+                                                   f"{r.status})" for r in rs)) if rs else \
+            "; no receipt with this account, amount and cheque number was found"
+        return verdict("reversal_needed",
+                       f"Returned cheque {txn.cheque_no or '(no number)'}: nothing is cleared or "
+                       f"reversed here; finance must reverse it in EBS{found}", rs)
 
-    # 3. Cheque number: if the bank gives one, the record must be a cheque with
-    #    exactly that number (exact text, leading zeros count).
-    if txn.cheque_no is not None:
-        before = cands
-        cands = _filter("same cheque_no", cands,
-                        lambda c: c.payment_mode == "CHEQUE" and c.cheque_no == txn.cheque_no, trace)
-        if not cands:
-            return review("NO_MATCH",
-                          f"Cheque {txn.cheque_no!r} matches none of the "
-                          f"{len(before)} amount-matching record(s)", before)
-    else:
-        trace.append(("same cheque_no (bank sent none; step skipped)", _ids(cands)))
+    if not rs:
+        return verdict("no_match", f"No REMITTED or CLEARED receipt on {txn.bank} {txn.account_no} "
+                                   f"with amount exactly {txn.amount}")
 
-    # 4. Value date within 3 working days of maturity (cheque) or receipt (cash)
+    before = rs
+    rs = _cheque_rule(txn, rs, trace)
+    if not rs:
+        return verdict("no_match", f"Cheque {txn.cheque_no!r} matches none of the "
+                                   f"{len(before)} receipt(s) with this account and amount", before)
+
+    # Same account, amount AND cheque number already CLEARED: a duplicate whatever the date
+    same_cheque_cleared = ([r for r in rs if r.status == CLEARED]
+                           if txn.cheque_no is not None else [])
+
     if txn.value_date is None:
-        return review("MISSING_VALUE_DATE", "Bank sent no value date, so the date rule can't be checked",
-                      cands)
-    before = cands
-
-    def in_window(c: Collection) -> bool:
-        base = c.maturity_date if c.payment_mode == "CHEQUE" else c.receipt_date
-        return base is not None and within_working_days(
-            txn.value_date, base, VALUE_DATE_WINDOW_WORKING_DAYS, hol)
-
-    cands = _filter(f"value date within {VALUE_DATE_WINDOW_WORKING_DAYS} working days",
-                    cands, in_window, trace)
-    if not cands:
-        return review("NO_MATCH",
-                      f"Value date {txn.value_date} is outside the "
-                      f"{VALUE_DATE_WINDOW_WORKING_DAYS}-working-day window of all "
-                      f"{len(before)} amount-matching record(s)", before)
-
-    # 5. The decision
-    if len(cands) == 1:
-        c = cands[0]
-        return Decision("CLEAR", "UNIQUE_MATCH",
-                        f"Exactly one REMITTED record matches: {c.col_no}",
-                        col_no=c.col_no, candidates=_ids(cands), trace=tuple(trace))
-    return review("MULTIPLE_MATCHES",
-                  f"{len(cands)} REMITTED records match equally; a person must choose", cands)
-
-
-def match_return(txn: BankTxn, records: Iterable[Collection]) -> Decision:
-    """Decide what to do with a CHEQUE_RETURNED. It never clears anything."""
-    if txn.txn_type != "CHEQUE_RETURNED":
-        raise ValueError("match_return only handles CHEQUE_RETURNED transactions")
-    trace: list[Step] = []
-    cands = list(records)
-    cands = _filter("same bank and account", cands,
-                    lambda c: c.remit_bank == txn.bank and c.remit_account == txn.account_no, trace)
-    cands = _filter("cheque, exact amount", cands,
-                    lambda c: c.payment_mode == "CHEQUE" and c.amount == txn.amount, trace)
-    if txn.cheque_no is not None:
-        cands = _filter("same cheque_no", cands, lambda c: c.cheque_no == txn.cheque_no, trace)
-    cleared = [c for c in cands if c.status == "CLEARED"]
-    remitted = [c for c in cands if c.status == "REMITTED"]
-
+        return verdict("no_match", "The bank sent no value date, so the date rule can't be checked",
+                       rs)
+    before = rs
+    rs = _filter(f"value date within {VALUE_DATE_WINDOW_WORKING_DAYS} working days of deposit date",
+                 rs, lambda r: within_working_days(txn.value_date, r.deposit_date,
+                                                   VALUE_DATE_WINDOW_WORKING_DAYS, hol), trace)
+    remitted = [r for r in rs if r.status == REMITTED]
+    cleared = same_cheque_cleared or [r for r in rs if r.status == CLEARED]
+    rs = remitted + cleared
+    if not rs:
+        return verdict("no_match", f"Value date {txn.value_date} is outside the "
+                                   f"{VALUE_DATE_WINDOW_WORKING_DAYS}-working-day window after the "
+                                   f"deposit date of all {len(before)} receipt(s) with this account "
+                                   "and amount", before)
+    if len(remitted) == 1 and not cleared:
+        r = remitted[0]
+        return verdict("match", f"Exactly one REMITTED receipt matches: {r.cash_receipt_id} "
+                                f"({r.receipt_number})", rs, r)
+    if not remitted:
+        return verdict("duplicate", "Already CLEARED: "
+                       + ", ".join(f"{r.cash_receipt_id} ({r.receipt_number})" for r in cleared), rs)
     if cleared:
-        one = cleared[0].col_no if len(cleared) == 1 else None
-        return Decision(
-            "REVIEW", "CHEQUE_RETURNED_AFTER_CLEARING",
-            f"Returned cheque {txn.cheque_no or '(no number)'} belongs to CLEARED record(s) "
-            f"{', '.join(_ids(cleared))}: reversal needed",
-            col_no=one, priority="HIGH", candidates=_ids(cleared), trace=tuple(trace))
-    if remitted:
-        one = remitted[0].col_no if len(remitted) == 1 else None
-        return Decision(
-            "REVIEW", "CHEQUE_RETURNED",
-            f"Returned cheque {txn.cheque_no or '(no number)'} for REMITTED record(s) "
-            f"{', '.join(_ids(remitted))}; not cleared",
-            col_no=one, candidates=_ids(remitted), trace=tuple(trace))
-    return Decision("REVIEW", "CHEQUE_RETURNED_NO_MATCH",
-                    f"Returned cheque {txn.cheque_no or '(no number)'} matches no REMITTED "
-                    f"or CLEARED record", trace=tuple(trace))
-
-
-def decide(txn: BankTxn, records: Iterable[Collection],
-           holidays: Iterable[date] = DEFAULT_HOLIDAYS) -> Decision:
-    if txn.txn_type == "CREDIT":
-        return match_credit(txn, records, holidays)
-    return match_return(txn, records)
+        return verdict("ambiguous", f"{len(remitted)} REMITTED and {len(cleared)} CLEARED receipt(s) "
+                                    "match: this may be a repeat of a payment already cleared", rs)
+    return verdict("ambiguous", f"{len(remitted)} REMITTED receipts match equally", rs)

@@ -1,12 +1,10 @@
-"""Money, working days, seed self-check and /health."""
+"""Money and working days."""
 
 from datetime import date
 from decimal import Decimal
 
 import pytest
-from fastapi.testclient import TestClient
 
-from app import db
 from app.money import from_paisa, to_decimal, to_paisa
 from app.workdays import add_working_days, within_working_days
 
@@ -44,32 +42,21 @@ def test_value_date_before_base_is_outside_window():
     assert not within_working_days(date(2026, 12, 9), date(2026, 12, 10), 3)
 
 
-# ------------------------------------------------------------ seed self-check
-def test_seed_self_check_passes(tmp_path):
-    stats = db.reset_database(tmp_path / "s.sqlite")
-    assert stats["remitted_count"] == 50
-    assert stats["remitted_total"] == Decimal("48764084.07")
+def test_log_file_is_written_to_log_dir(tmp_path, monkeypatch):
+    import logging
 
-
-def test_seed_self_check_failure_deletes_the_database(tmp_path, monkeypatch):
-    monkeypatch.setitem(db.SEED_EXPECTED, "remitted_count", 49)
-    path = tmp_path / "s.sqlite"
-    with pytest.raises(db.SeedCheckError, match="remitted_count"):
-        db.reset_database(path)
-    assert not path.exists()
-
-
-# ------------------------------------------------------------ /health
-def test_health_reports_seed_totals(db_path, monkeypatch):
-    monkeypatch.setenv("SQLITE_PATH", str(db_path))
-    from app.main import app
-    body = TestClient(app).get("/health").json()
-    assert body == {"status": "ok", "database": "ok",
-                    "remitted_count": 50, "remitted_total": "48764084.07"}
-
-
-def test_health_without_database_is_503(tmp_path, monkeypatch):
-    monkeypatch.setenv("SQLITE_PATH", str(tmp_path / "missing.sqlite"))
-    from app.main import app
-    r = TestClient(app).get("/health")
-    assert r.status_code == 503 and r.json()["database"] == "unreachable"
+    from app import main
+    monkeypatch.setenv("LOG_DIR", str(tmp_path))
+    root = logging.getLogger()
+    before = list(root.handlers)
+    try:
+        path = main.log_to_file()
+        assert main.log_to_file() == path and len(root.handlers) == len(before) + 1   # added once
+        logging.getLogger("matcher.test").warning("hello log file")
+        for h in root.handlers:
+            h.flush()
+        assert path == tmp_path / "matcher.log" and "hello log file" in path.read_text(encoding="utf-8")
+    finally:
+        for h in root.handlers[len(before):]:
+            root.removeHandler(h)
+            h.close()

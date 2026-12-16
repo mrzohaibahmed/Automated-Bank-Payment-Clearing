@@ -3,8 +3,10 @@
 The bank code always comes from the authenticated URL (/webhooks/{bank}),
 never from the payload. JSON decimals are parsed as Decimal, never float.
 
-Formats (fictional, but shaped like real bank APIs):
+Every format here is a PLACEHOLDER until each bank sends its official API spec
+(shaped like typical Pakistani corporate credit notifications):
   ABL     flat camelCase; amount "750000.00"; date YYYY-MM-DD; type CREDIT / CHQ_RETURN
+  MCB     camelCase; amount "750000.00"; date DD-MM-YYYY; drCrIndicator C/R; instrumentType CHQ/CASH/IBFT/RAAST
   UBL     nested snake_case; amount in integer paisa; date YYYYMMDD; type CR / RET
   HBL     UPPER_CASE keys; amount "750,000.00"; date DD-MM-YYYY; TXN_CODE CLG/CSH/RTN
   JS      event envelope {event, event_id, data{...}}; product CURRENT_DEPOSIT / PLS_SAVINGS
@@ -92,6 +94,7 @@ def _build(bank: str, raw: str, **kw: Any) -> BankTxn:
 
 
 # ---------------------------------------------------------------- ABL
+# PLACEHOLDER FORMAT - replace with the official ABL API spec
 def parse_abl(d: dict, raw: str) -> BankTxn:
     return _build(
         "ABL", raw,
@@ -100,7 +103,7 @@ def parse_abl(d: dict, raw: str) -> BankTxn:
         account_type=_pick(_str(d, "accountType"), {"CD": "CD", "PLS": "PLS"}, "accountType"),
         amount=_amount_str(_str(d, "amount"), "amount"),
         currency=_str(d, "currency"),
-        txn_type=_pick(_str(d, "type"), {"CREDIT": "CREDIT", "CHQ_RETURN": "CHEQUE_RETURNED"}, "type"),
+        txn_type=_pick(_str(d, "type"), {"CREDIT": "CREDIT", "CHQ_RETURN": "RETURN"}, "type"),
         cheque_no=_str(d, "chequeNo", required=False),
         drawee_bank=_str(d, "draweeBank", required=False),
         value_date=_date(_str(d, "valueDate"), "%Y-%m-%d", "valueDate"),
@@ -108,7 +111,43 @@ def parse_abl(d: dict, raw: str) -> BankTxn:
         narration=_str(d, "narration", required=False))
 
 
+# ---------------------------------------------------------------- MCB
+# PLACEHOLDER FORMAT - replace with the official MCB API spec
+# {"transactionId":"MCB2026121500012345","creditAccount":"0987654321",
+#  "accountTitle":"KOHAT CEMENT COMPANY LTD","txnAmount":"2000000.00","currencyCode":"PKR",
+#  "drCrIndicator":"C","instrumentType":"CHQ","instrumentNo":"14786293","draweeBankCode":"ABL",
+#  "valueDate":"15-12-2026","postingDateTime":"2026-12-15T10:15:00+05:00",
+#  "narration":"CHQ DEP QURESHI BROTHERS"}
+# drCrIndicator: C credit, R returned cheque. instrumentType: CHQ / CASH / IBFT / RAAST.
+# instrumentNo is a cheque number only for CHQ (for IBFT/RAAST it is a transfer reference,
+# so it is not used as the cheque number). No account type is sent.
+MCB_INSTRUMENTS = ("CHQ", "CASH", "IBFT", "RAAST")
+
+
+def parse_mcb(d: dict, raw: str) -> BankTxn:
+    txn_type = _pick(_str(d, "drCrIndicator"), {"C": "CREDIT", "R": "RETURN"}, "drCrIndicator")
+    instrument = _pick(_str(d, "instrumentType"), {k: k for k in MCB_INSTRUMENTS}, "instrumentType")
+    if txn_type == "RETURN" and instrument != "CHQ":
+        raise PayloadError(f"A returned item (drCrIndicator R) must be a cheque, got {instrument!r}")
+    is_cheque = instrument == "CHQ"
+    _str(d, "accountTitle", required=False)          # type-checked only; not used for matching
+    return _build(
+        "MCB", raw,
+        txn_id=_str(d, "transactionId"),
+        account_no=_str(d, "creditAccount"),
+        account_type=None,
+        amount=_amount_str(_str(d, "txnAmount"), "txnAmount"),
+        currency=_str(d, "currencyCode"),
+        txn_type=txn_type,
+        cheque_no=_str(d, "instrumentNo", required=is_cheque) if is_cheque else None,
+        drawee_bank=_str(d, "draweeBankCode", required=False) if is_cheque else None,
+        value_date=_date(_str(d, "valueDate"), "%d-%m-%Y", "valueDate"),
+        txn_time=_str(d, "postingDateTime", required=False),
+        narration=_str(d, "narration", required=False))
+
+
 # ---------------------------------------------------------------- UBL
+# PLACEHOLDER FORMAT - replace with the official UBL API spec
 def parse_ubl(d: dict, raw: str) -> BankTxn:
     paisa = _get(d, "transaction", "amount_paisa")
     if isinstance(paisa, bool) or not isinstance(paisa, int):
@@ -123,7 +162,7 @@ def parse_ubl(d: dict, raw: str) -> BankTxn:
         amount=from_paisa(paisa),
         currency=_str(d, "transaction", "currency"),
         txn_type=_pick(_str(d, "transaction", "type"),
-                       {"CR": "CREDIT", "RET": "CHEQUE_RETURNED"}, "transaction.type"),
+                       {"CR": "CREDIT", "RET": "RETURN"}, "transaction.type"),
         cheque_no=_str(instrument, "number", required=False),
         drawee_bank=_str(instrument, "drawee", required=False),
         value_date=_date(_str(d, "transaction", "value_date"), "%Y%m%d", "transaction.value_date"),
@@ -132,10 +171,11 @@ def parse_ubl(d: dict, raw: str) -> BankTxn:
 
 
 # ---------------------------------------------------------------- HBL
+# PLACEHOLDER FORMAT - replace with the official HBL API spec
 def parse_hbl(d: dict, raw: str) -> BankTxn:
     code = _str(d, "TXN_CODE")
     dr_cr = _str(d, "DR_CR")
-    txn_type = _pick(code, {"CLG": "CREDIT", "CSH": "CREDIT", "RTN": "CHEQUE_RETURNED"}, "TXN_CODE")
+    txn_type = _pick(code, {"CLG": "CREDIT", "CSH": "CREDIT", "RTN": "RETURN"}, "TXN_CODE")
     if txn_type == "CREDIT" and dr_cr != "C":
         raise PayloadError(f"TXN_CODE {code} must be a credit (DR_CR 'C'), got {dr_cr!r}")
     amt = _str(d, "TXN_AMT").replace(",", "")
@@ -155,9 +195,10 @@ def parse_hbl(d: dict, raw: str) -> BankTxn:
 
 
 # ---------------------------------------------------------------- JS
+# PLACEHOLDER FORMAT - replace with the official JS API spec
 def parse_js(d: dict, raw: str) -> BankTxn:
     txn_type = _pick(_str(d, "event"),
-                     {"account.credited": "CREDIT", "cheque.returned": "CHEQUE_RETURNED"}, "event")
+                     {"account.credited": "CREDIT", "cheque.returned": "RETURN"}, "event")
     data = _get(d, "data")
     cheque = _get(data, "cheque", required=False) or {}
     return _build(
@@ -177,13 +218,14 @@ def parse_js(d: dict, raw: str) -> BankTxn:
 
 
 # ---------------------------------------------------------------- MEEZAN
+# PLACEHOLDER FORMAT - replace with the official Meezan API spec
 def parse_meezan(d: dict, raw: str) -> BankTxn:
     returned = _get(d, "RtrInd", required=False)
     if returned is not None and not isinstance(returned, bool):
         raise PayloadError("Field RtrInd must be true or false")
     ind = _str(d, "CdtDbtInd")
     if returned:
-        txn_type = "CHEQUE_RETURNED"
+        txn_type = "RETURN"
     elif ind == "CRDT":
         txn_type = "CREDIT"
     else:
@@ -204,6 +246,7 @@ def parse_meezan(d: dict, raw: str) -> BankTxn:
 
 
 # ---------------------------------------------------------------- BOK
+# PLACEHOLDER FORMAT - replace with the official BOK API spec
 def parse_bok(d: dict, raw: str) -> BankTxn:
     amt = _get(d, "amt")
     if isinstance(amt, bool) or not isinstance(amt, (Decimal, int)):
@@ -215,7 +258,7 @@ def parse_bok(d: dict, raw: str) -> BankTxn:
         account_type=_pick(_str(d, "acc_type"), {"cd": "CD", "pls": "PLS"}, "acc_type"),
         amount=Decimal(amt),
         currency=_str(d, "ccy"),
-        txn_type=_pick(_str(d, "txn"), {"credit": "CREDIT", "return": "CHEQUE_RETURNED"}, "txn"),
+        txn_type=_pick(_str(d, "txn"), {"credit": "CREDIT", "return": "RETURN"}, "txn"),
         cheque_no=_str(d, "chq", required=False),
         drawee_bank=_str(d, "chq_bank", required=False),
         value_date=_date(_str(d, "val_date"), "%Y/%m/%d", "val_date"),
@@ -224,7 +267,7 @@ def parse_bok(d: dict, raw: str) -> BankTxn:
 
 
 ADAPTERS: dict[str, Callable[[dict, str], BankTxn]] = {
-    "ABL": parse_abl, "UBL": parse_ubl, "HBL": parse_hbl,
+    "ABL": parse_abl, "MCB": parse_mcb, "UBL": parse_ubl, "HBL": parse_hbl,
     "JS": parse_js, "MEEZAN": parse_meezan, "BOK": parse_bok,
 }
 

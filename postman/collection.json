@@ -1,0 +1,724 @@
+{
+  "info": {
+    "_postman_id": "6f1c2a52-6e4b-4d3c-9a7e-0b5c1d2e3f41",
+    "name": "Payment Clearing - bank webhooks",
+    "description": "One signed webhook per bank, against the matcher connected to Oracle EBS TEST. Select the 'Payment Clearing - EBS TEST' environment, put each bank's secret (from .env) in BANK_SECRET_<BANK>, and set account_no, account_type, amount, cheque_no (empty for cash) and value_date to a REMITTED receipt on EBS TEST. The collection's pre-request script puts them in each bank's format, sets a new txn_id, and adds X-Timestamp and X-Signature exactly as the webhook verifies them. The answer's decision: would_clear (shadow mode), cleared / clear_failed (write mode), duplicate, no_match, ambiguous, reversal_needed (returned cheque). The account must be listed in BANK_ACCOUNTS in .env. The 'Case - ...' requests check wrong amount, duplicate, bad signature and returned cheque. The 'Receipt 11415881 (ABL)' and 'Receipt 11422846 (Meezan)' requests use their own r<id>_* environment values.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "event": [
+    {
+      "listen": "prerequest",
+      "script": {
+        "type": "text/javascript",
+        "exec": [
+          "// Signs the request exactly as the matcher verifies it (matcher/app/security.py):",
+          "//   X-Timestamp = Unix time in seconds",
+          "//   X-Signature = lowercase hex HMAC-SHA256(secret, X-Timestamp + \".\" + raw body)",
+          "// The secret comes from the environment variable BANK_SECRET_<BANK> (same name as in .env).",
+          "const BANKS = {abl: \"ABL\", mcb: \"MCB\", ubl: \"UBL\", hbl: \"HBL\", js: \"JS\", meezan: \"MEEZAN\", bok: \"BOK\"};",
+          "const path = pm.request.url.path.filter(function (p) { return p; });",
+          "const slug = String(path[path.length - 1] || \"\").toLowerCase();",
+          "const bank = BANKS[slug];",
+          "if (!bank) {",
+          "    throw new Error(\"Unknown bank '\" + slug + \"' in the URL: use /webhooks/abl, mcb, ubl, hbl, js, meezan or bok\");",
+          "}",
+          "const secretName = \"BANK_SECRET_\" + bank;",
+          "const secret = pm.environment.get(secretName);",
+          "if (!secret || secret.length < 32) {",
+          "    throw new Error(\"Set \" + secretName + \" in the selected Postman environment (copy it from .env)\");",
+          "}",
+          "",
+          "// A new transaction id (and message id) for every send. To test a duplicate,",
+          "// replace {{txn_id}} in the body with a fixed value and send twice.",
+          "function randomHex(n) {",
+          "    let s = \"\";",
+          "    for (let i = 0; i < n; i++) { s += \"0123456789ABCDEF\"[Math.floor(Math.random() * 16)]; }",
+          "    return s;",
+          "}",
+          "pm.variables.set(\"txn_id\", bank + \"-PM-\" + randomHex(10));",
+          "pm.variables.set(\"msg_id\", randomHex(8) + \"-\" + randomHex(4) + \"-\" + randomHex(4) + \"-\" + randomHex(12));",
+          "",
+          "// The payment to send, from the environment: a REAL receipt on EBS TEST to match.",
+          "// Requests named \"Receipt <id> ...\" read their own values r<id>_account_no, r<id>_amount,",
+          "// r<id>_cheque_no and r<id>_value_date (python -m app.manage show-receipt <id> prints them).",
+          "const reqName = (pm.info && pm.info.requestName) || \"\";",
+          "const receiptMatch = /^Receipt (\\d+)/.exec(reqName);",
+          "const pre = receiptMatch ? \"r\" + receiptMatch[1] + \"_\" : \"\";",
+          "// Values come from the request's collection variables if set, else the environment.",
+          "function val(name) {",
+          "    const v = pm.variables.get(name);",
+          "    return (v === undefined || v === null || v === \"\") ? pm.environment.get(name) : v;",
+          "}",
+          "function need(name, re, example) {",
+          "    const v = String(val(name) || \"\").trim();",
+          "    if (!re.test(v)) { throw new Error(\"Set \" + name + \" in the environment, like \" + example); }",
+          "    return v;",
+          "}",
+          "const account = need(pre + \"account_no\", /^[0-9-]+$/, \"1001001001\");",
+          "const acctType = need(val(pre + \"account_type\") ? pre + \"account_type\" : \"account_type\", /^(CD|PLS)$/, \"CD or PLS\");",
+          "const amount = need(pre + \"amount\", /^[0-9]+\\.[0-9]{2}$/, \"750000.00 (two decimals, no commas)\");",
+          "const valueDate = need(pre + \"value_date\", /^\\d{4}-\\d{2}-\\d{2}$/, \"2026-12-09\");",
+          "const cheque = String(val(pre + \"cheque_no\") || \"\").trim();   // empty = cash",
+          "const [y, m, d] = valueDate.split(\"-\");",
+          "const TYPES = {ABL: [\"CD\", \"PLS\"], MCB: [\"CURRENT\", \"PLS\"], UBL: [\"CURRENT\", \"PLS_SAVING\"], HBL: [\"CD\", \"PLS\"],",
+          "               JS: [\"CURRENT_DEPOSIT\", \"PLS_SAVINGS\"], MEEZAN: [\"CACC\", \"SVGS\"], BOK: [\"cd\", \"pls\"]};",
+          "pm.variables.set(\"account_no\", account);",
+          "pm.variables.set(\"account_type_bank\", TYPES[bank][acctType === \"CD\" ? 0 : 1]);",
+          "pm.variables.set(\"amount\", amount);",
+          "pm.variables.set(\"amount_paisa\", String(BigInt(amount.replace(\".\", \"\"))));   // exact, no float",
+          "pm.variables.set(\"cheque_no\", cheque);",
+          "pm.variables.set(\"mcb_instrument_type\", cheque ? \"CHQ\" : \"CASH\");      // MCB: CHQ / CASH / IBFT / RAAST",
+          "pm.variables.set(\"value_date\", valueDate);",
+          "pm.variables.set(\"value_date_ubl\", y + m + d);",
+          "pm.variables.set(\"value_date_hbl\", d + \"-\" + m + \"-\" + y);",
+          "pm.variables.set(\"value_date_bok\", y + \"/\" + m + \"/\" + d);",
+          "pm.variables.set(\"value_date_mcb\", d + \"-\" + m + \"-\" + y);                 // DD-MM-YYYY",
+          "",
+          "// Test cases (requests named \"Case - ...\"):",
+          "const paisa = BigInt(amount.replace(\".\", \"\"));",
+          "const wrong = String(paisa + 1n);                                   // amount + 0.01, exact",
+          "pm.variables.set(\"amount_wrong\", wrong.slice(0, -2) + \".\" + wrong.slice(-2));",
+          "if (pm.request.body.raw.indexOf(\"{{cleared_\") >= 0) {",
+          "    // duplicate case: a receipt on the same account that is already CLEARED",
+          "    pm.variables.set(\"cleared_amount\", need(\"cleared_amount\", /^[0-9]+\\.[0-9]{2}$/, \"500000.00 (a CLEARED receipt)\"));",
+          "    pm.variables.set(\"cleared_value_date\", need(\"cleared_value_date\", /^\\d{4}-\\d{2}-\\d{2}$/, \"its deposit date\"));",
+          "    pm.variables.set(\"cleared_cheque_no\", String(val(\"cleared_cheque_no\") || \"\").trim());",
+          "}",
+          "",
+          "// Resolve {{variables}} now and send exactly the text that is signed.",
+          "const body = pm.variables.replaceIn(pm.request.body.raw);",
+          "pm.request.body.update(body);",
+          "",
+          "const timestamp = Math.floor(Date.now() / 1000).toString();",
+          "const signature = CryptoJS.HmacSHA256(timestamp + \".\" + body, secret).toString(CryptoJS.enc.Hex);",
+          "pm.request.headers.upsert({key: \"X-Timestamp\", value: timestamp});",
+          "pm.request.headers.upsert({key: \"X-Signature\", value: /bad signature/i.test(reqName)\n    ? signature.slice(0, -1) + (signature.slice(-1) === \"0\" ? \"1\" : \"0\")   // one character changed\n    : signature});"
+        ]
+      }
+    },
+    {
+      "listen": "test",
+      "script": {
+        "type": "text/javascript",
+        "exec": [
+          "// Shows the matcher's answer in the Test Results tab; case requests also check it.",
+          "const r = pm.response.json();",
+          "pm.test(\"HTTP \" + pm.response.code + \": \" + (r.decision || r.code || r.status)",
+          "        + (r.cash_receipt_id ? \" receipt \" + r.cash_receipt_id + \" \" + (r.receipt_number || \"\")",
+          "           + \" (\" + r.status_before + \" -> \" + r.status_after + \")\" : \"\")",
+          "        + (r.candidate_ids && r.candidate_ids.length ? \" candidates \" + r.candidate_ids.join(\",\") : \"\")",
+          "        + \" - \" + (r.reason || r.detail || \"\"), function () {});",
+          "const EXPECT = {\"wrong amount\": [200, \"no_match\"], \"duplicate\": [200, \"duplicate\"],",
+          "                \"bad signature\": [401, \"BAD_SIGNATURE\"], \"returned cheque\": [200, \"reversal_needed\"]};",
+          "const name = pm.info.requestName.toLowerCase();",
+          "Object.keys(EXPECT).forEach(function (k) {",
+          "    if (name.indexOf(\"case - \" + k) === 0) {",
+          "        pm.test(\"Expected \" + EXPECT[k].join(\" \"), function () {",
+          "            pm.expect(pm.response.code).to.eql(EXPECT[k][0]);",
+          "            pm.expect(r.decision || r.code).to.eql(EXPECT[k][1]);",
+          "        });",
+          "    }",
+          "});",
+          "const want = /expect ([a-z_]+)/.exec(name);",
+          "if (want) {",
+          "    pm.test(\"Expected \" + want[1], function () {",
+          "        pm.expect(pm.response.code).to.eql(200);",
+          "        pm.expect(r.decision).to.eql(want[1]);",
+          "    });",
+          "}"
+        ]
+      }
+    }
+  ],
+  "item": [
+    {
+      "name": "ABL - credit (amount, account, cheque from the environment)",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"txnRef\": \"{{txn_id}}\",\n  \"accountNumber\": \"{{account_no}}\",\n  \"accountType\": \"{{account_type_bank}}\",\n  \"amount\": \"{{amount}}\",\n  \"currency\": \"PKR\",\n  \"type\": \"CREDIT\",\n  \"chequeNo\": \"{{cheque_no}}\",\n  \"valueDate\": \"{{value_date}}\",\n  \"narration\": \"Postman test\"\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        },
+        "url": {
+          "raw": "{{base_url}}/webhooks/abl",
+          "host": [
+            "{{base_url}}"
+          ],
+          "path": [
+            "webhooks",
+            "abl"
+          ]
+        },
+        "description": "ABL's own message format, filled from the environment. Nothing here is fixed demo data: set the values of a REMITTED receipt on EBS TEST."
+      }
+    },
+    {
+      "name": "MCB - credit (amount, account, cheque from the environment)",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"transactionId\": \"{{txn_id}}\",\n  \"creditAccount\": \"{{account_no}}\",\n  \"accountTitle\": \"KOHAT CEMENT COMPANY LTD\",\n  \"txnAmount\": \"{{amount}}\",\n  \"currencyCode\": \"PKR\",\n  \"drCrIndicator\": \"C\",\n  \"instrumentType\": \"{{mcb_instrument_type}}\",\n  \"instrumentNo\": \"{{cheque_no}}\",\n  \"draweeBankCode\": \"ABL\",\n  \"valueDate\": \"{{value_date_mcb}}\",\n  \"postingDateTime\": \"2026-12-15T10:15:00+05:00\",\n  \"narration\": \"Postman test\"\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        },
+        "url": {
+          "raw": "{{base_url}}/webhooks/mcb",
+          "host": [
+            "{{base_url}}"
+          ],
+          "path": [
+            "webhooks",
+            "mcb"
+          ]
+        },
+        "description": "MCB credit notification (PLACEHOLDER FORMAT until MCB's official API spec): drCrIndicator C credit / R returned cheque, instrumentType CHQ (cheque_no set) or CASH (cheque_no empty), valueDate DD-MM-YYYY. Filled from the environment: set the values of a REMITTED receipt on EBS TEST."
+      }
+    },
+    {
+      "name": "UBL - credit (amount, account, cheque from the environment)",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"transaction\": {\n    \"id\": \"{{txn_id}}\",\n    \"type\": \"CR\",\n    \"amount_paisa\": {{amount_paisa}},\n    \"currency\": \"PKR\",\n    \"value_date\": \"{{value_date_ubl}}\"\n  },\n  \"account\": {\n    \"number\": \"{{account_no}}\",\n    \"category\": \"{{account_type_bank}}\"\n  },\n  \"instrument\": {\n    \"number\": \"{{cheque_no}}\"\n  },\n  \"remarks\": \"Postman test\"\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        },
+        "url": {
+          "raw": "{{base_url}}/webhooks/ubl",
+          "host": [
+            "{{base_url}}"
+          ],
+          "path": [
+            "webhooks",
+            "ubl"
+          ]
+        },
+        "description": "UBL's own message format, filled from the environment. Nothing here is fixed demo data: set the values of a REMITTED receipt on EBS TEST."
+      }
+    },
+    {
+      "name": "HBL - credit (amount, account, cheque from the environment)",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"TXN_ID\": \"{{txn_id}}\",\n  \"ACCT_NO\": \"{{account_no}}\",\n  \"ACCT_TYPE\": \"{{account_type_bank}}\",\n  \"TXN_AMT\": \"{{amount}}\",\n  \"CCY\": \"PKR\",\n  \"DR_CR\": \"C\",\n  \"TXN_CODE\": \"CLG\",\n  \"CHQ_NO\": \"{{cheque_no}}\",\n  \"VALUE_DT\": \"{{value_date_hbl}}\",\n  \"NARR\": \"Postman test\"\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        },
+        "url": {
+          "raw": "{{base_url}}/webhooks/hbl",
+          "host": [
+            "{{base_url}}"
+          ],
+          "path": [
+            "webhooks",
+            "hbl"
+          ]
+        },
+        "description": "HBL's own message format, filled from the environment. Nothing here is fixed demo data: set the values of a REMITTED receipt on EBS TEST."
+      }
+    },
+    {
+      "name": "JS - credit (amount, account, cheque from the environment)",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"event\": \"account.credited\",\n  \"event_id\": \"{{msg_id}}\",\n  \"data\": {\n    \"txn_ref\": \"{{txn_id}}\",\n    \"account\": {\n      \"number\": \"{{account_no}}\",\n      \"product\": \"{{account_type_bank}}\"\n    },\n    \"money\": {\n      \"value\": \"{{amount}}\",\n      \"currency\": \"PKR\"\n    },\n    \"cheque\": {\n      \"serial\": \"{{cheque_no}}\"\n    },\n    \"value_date\": \"{{value_date}}\",\n    \"description\": \"Postman test\"\n  }\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        },
+        "url": {
+          "raw": "{{base_url}}/webhooks/js",
+          "host": [
+            "{{base_url}}"
+          ],
+          "path": [
+            "webhooks",
+            "js"
+          ]
+        },
+        "description": "JS's own message format, filled from the environment. Nothing here is fixed demo data: set the values of a REMITTED receipt on EBS TEST."
+      }
+    },
+    {
+      "name": "MEEZAN - credit (amount, account, cheque from the environment)",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"MsgId\": \"{{msg_id}}\",\n  \"NtryRef\": \"{{txn_id}}\",\n  \"Acct\": {\n    \"Id\": \"{{account_no}}\",\n    \"Tp\": \"{{account_type_bank}}\"\n  },\n  \"Amt\": {\n    \"Ccy\": \"PKR\",\n    \"Value\": \"{{amount}}\"\n  },\n  \"CdtDbtInd\": \"CRDT\",\n  \"RtrInd\": false,\n  \"ValDt\": \"{{value_date}}\",\n  \"ChqNb\": \"{{cheque_no}}\",\n  \"AddtlInf\": \"Postman test\"\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        },
+        "url": {
+          "raw": "{{base_url}}/webhooks/meezan",
+          "host": [
+            "{{base_url}}"
+          ],
+          "path": [
+            "webhooks",
+            "meezan"
+          ]
+        },
+        "description": "MEEZAN's own message format, filled from the environment. Nothing here is fixed demo data: set the values of a REMITTED receipt on EBS TEST."
+      }
+    },
+    {
+      "name": "BOK - credit (amount, account, cheque from the environment)",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"ref_no\": \"{{txn_id}}\",\n  \"acc\": \"{{account_no}}\",\n  \"acc_type\": \"{{account_type_bank}}\",\n  \"amt\": {{amount}},\n  \"ccy\": \"PKR\",\n  \"txn\": \"credit\",\n  \"chq\": \"{{cheque_no}}\",\n  \"val_date\": \"{{value_date_bok}}\",\n  \"memo\": \"Postman test\"\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        },
+        "url": {
+          "raw": "{{base_url}}/webhooks/bok",
+          "host": [
+            "{{base_url}}"
+          ],
+          "path": [
+            "webhooks",
+            "bok"
+          ]
+        },
+        "description": "BOK's own message format, filled from the environment. Nothing here is fixed demo data: set the values of a REMITTED receipt on EBS TEST."
+      }
+    },
+    {
+      "name": "Receipt 11415881 (ABL)",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"txnRef\": \"{{txn_id}}\",\n  \"accountNumber\": \"{{account_no}}\",\n  \"accountType\": \"{{account_type_bank}}\",\n  \"amount\": \"{{amount}}\",\n  \"currency\": \"PKR\",\n  \"type\": \"CREDIT\",\n  \"chequeNo\": \"{{cheque_no}}\",\n  \"valueDate\": \"{{value_date}}\",\n  \"narration\": \"Postman test\"\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        },
+        "url": {
+          "raw": "{{base_url}}/webhooks/abl",
+          "host": [
+            "{{base_url}}"
+          ],
+          "path": [
+            "webhooks",
+            "abl"
+          ]
+        },
+        "description": "Ready request for EBS TEST receipt 11415881: set r11415881_account_no, r11415881_amount, r11415881_cheque_no and r11415881_value_date in the environment (python -m app.manage show-receipt 11415881 prints them). Expect would_clear in shadow mode, cleared in write mode, duplicate if already CLEARED."
+      }
+    },
+    {
+      "name": "Receipt 11422846 (Meezan)",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"MsgId\": \"{{msg_id}}\",\n  \"NtryRef\": \"{{txn_id}}\",\n  \"Acct\": {\n    \"Id\": \"{{account_no}}\",\n    \"Tp\": \"{{account_type_bank}}\"\n  },\n  \"Amt\": {\n    \"Ccy\": \"PKR\",\n    \"Value\": \"{{amount}}\"\n  },\n  \"CdtDbtInd\": \"CRDT\",\n  \"RtrInd\": false,\n  \"ValDt\": \"{{value_date}}\",\n  \"ChqNb\": \"{{cheque_no}}\",\n  \"AddtlInf\": \"Postman test\"\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        },
+        "url": {
+          "raw": "{{base_url}}/webhooks/meezan",
+          "host": [
+            "{{base_url}}"
+          ],
+          "path": [
+            "webhooks",
+            "meezan"
+          ]
+        },
+        "description": "Ready request for EBS TEST receipt 11422846: set r11422846_account_no, r11422846_amount, r11422846_cheque_no and r11422846_value_date in the environment (python -m app.manage show-receipt 11422846 prints them). Expect would_clear in shadow mode, cleared in write mode, duplicate if already CLEARED."
+      }
+    },
+    {
+      "name": "Receipt 11469849 (UBL) - expect would_clear",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"transaction\": {\n    \"id\": \"{{txn_id}}\",\n    \"type\": \"CR\",\n    \"amount_paisa\": {{amount_paisa}},\n    \"currency\": \"PKR\",\n    \"value_date\": \"{{value_date_ubl}}\"\n  },\n  \"account\": {\n    \"number\": \"{{account_no}}\",\n    \"category\": \"{{account_type_bank}}\"\n  },\n  \"instrument\": {\n    \"number\": \"{{cheque_no}}\"\n  },\n  \"remarks\": \"Postman test\"\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        },
+        "url": {
+          "raw": "{{base_url}}/webhooks/ubl",
+          "host": [
+            "{{base_url}}"
+          ],
+          "path": [
+            "webhooks",
+            "ubl"
+          ]
+        },
+        "description": "EBS TEST REMITTED receipt 11469849: UBL account 32802903274, 2000000.00, cheque 111, value date 2026-12-14 (its receipt date). Values are this collection's r11469849_* variables (Collection > Variables). Shadow mode answers would_clear; write mode cleared."
+      }
+    },
+    {
+      "name": "Receipt 11469850 (HBL) - expect would_clear",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"TXN_ID\": \"{{txn_id}}\",\n  \"ACCT_NO\": \"{{account_no}}\",\n  \"ACCT_TYPE\": \"{{account_type_bank}}\",\n  \"TXN_AMT\": \"{{amount}}\",\n  \"CCY\": \"PKR\",\n  \"DR_CR\": \"C\",\n  \"TXN_CODE\": \"CLG\",\n  \"CHQ_NO\": \"{{cheque_no}}\",\n  \"VALUE_DT\": \"{{value_date_hbl}}\",\n  \"NARR\": \"Postman test\"\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        },
+        "url": {
+          "raw": "{{base_url}}/webhooks/hbl",
+          "host": [
+            "{{base_url}}"
+          ],
+          "path": [
+            "webhooks",
+            "hbl"
+          ]
+        },
+        "description": "EBS TEST REMITTED receipt 11469850: HBL account 0042-79014657-03, 250000.00, cheque 125, value date 2026-12-14 (its receipt date). Values are this collection's r11469850_* variables (Collection > Variables). Shadow mode answers would_clear; write mode cleared."
+      }
+    },
+    {
+      "name": "Receipt 11469851 (ABL) - expect would_clear",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"txnRef\": \"{{txn_id}}\",\n  \"accountNumber\": \"{{account_no}}\",\n  \"accountType\": \"{{account_type_bank}}\",\n  \"amount\": \"{{amount}}\",\n  \"currency\": \"PKR\",\n  \"type\": \"CREDIT\",\n  \"chequeNo\": \"{{cheque_no}}\",\n  \"valueDate\": \"{{value_date}}\",\n  \"narration\": \"Postman test\"\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        },
+        "url": {
+          "raw": "{{base_url}}/webhooks/abl",
+          "host": [
+            "{{base_url}}"
+          ],
+          "path": [
+            "webhooks",
+            "abl"
+          ]
+        },
+        "description": "EBS TEST REMITTED receipt 11469851: ABL account 1000-0246750063, 600000.00, cheque 5102320315, value date 2026-12-14 (its receipt date). Values are this collection's r11469851_* variables (Collection > Variables). Shadow mode answers would_clear; write mode cleared."
+      }
+    },
+    {
+      "name": "Case - wrong amount (ABL)",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"txnRef\": \"{{txn_id}}\",\n  \"accountNumber\": \"{{account_no}}\",\n  \"accountType\": \"{{account_type_bank}}\",\n  \"amount\": \"{{amount_wrong}}\",\n  \"currency\": \"PKR\",\n  \"type\": \"CREDIT\",\n  \"chequeNo\": \"{{cheque_no}}\",\n  \"valueDate\": \"{{value_date}}\",\n  \"narration\": \"Postman test\"\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        },
+        "url": {
+          "raw": "{{base_url}}/webhooks/abl",
+          "host": [
+            "{{base_url}}"
+          ],
+          "path": [
+            "webhooks",
+            "abl"
+          ]
+        },
+        "description": "The environment's payment with 0.01 added: expect no_match, nothing changed."
+      }
+    },
+    {
+      "name": "Case - duplicate (ABL)",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"txnRef\": \"{{txn_id}}\",\n  \"accountNumber\": \"{{account_no}}\",\n  \"accountType\": \"{{account_type_bank}}\",\n  \"amount\": \"{{cleared_amount}}\",\n  \"currency\": \"PKR\",\n  \"type\": \"CREDIT\",\n  \"chequeNo\": \"{{cleared_cheque_no}}\",\n  \"valueDate\": \"{{cleared_value_date}}\",\n  \"narration\": \"Postman test\"\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        },
+        "url": {
+          "raw": "{{base_url}}/webhooks/abl",
+          "host": [
+            "{{base_url}}"
+          ],
+          "path": [
+            "webhooks",
+            "abl"
+          ]
+        },
+        "description": "A payment matching a receipt that is already CLEARED (set cleared_amount, cleared_cheque_no, cleared_value_date): expect duplicate."
+      }
+    },
+    {
+      "name": "Case - bad signature (ABL)",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"txnRef\": \"{{txn_id}}\",\n  \"accountNumber\": \"{{account_no}}\",\n  \"accountType\": \"{{account_type_bank}}\",\n  \"amount\": \"{{amount}}\",\n  \"currency\": \"PKR\",\n  \"type\": \"CREDIT\",\n  \"chequeNo\": \"{{cheque_no}}\",\n  \"valueDate\": \"{{value_date}}\",\n  \"narration\": \"Postman test\"\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        },
+        "url": {
+          "raw": "{{base_url}}/webhooks/abl",
+          "host": [
+            "{{base_url}}"
+          ],
+          "path": [
+            "webhooks",
+            "abl"
+          ]
+        },
+        "description": "Signed, then one character of X-Signature changed: expect 401 BAD_SIGNATURE, Oracle never read."
+      }
+    },
+    {
+      "name": "Case - returned cheque (ABL)",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"txnRef\": \"{{txn_id}}\",\n  \"accountNumber\": \"{{account_no}}\",\n  \"accountType\": \"{{account_type_bank}}\",\n  \"amount\": \"{{amount}}\",\n  \"currency\": \"PKR\",\n  \"type\": \"CHQ_RETURN\",\n  \"chequeNo\": \"{{cheque_no}}\",\n  \"valueDate\": \"{{value_date}}\",\n  \"narration\": \"Postman test\"\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        },
+        "url": {
+          "raw": "{{base_url}}/webhooks/abl",
+          "host": [
+            "{{base_url}}"
+          ],
+          "path": [
+            "webhooks",
+            "abl"
+          ]
+        },
+        "description": "The environment's cheque returned by the bank: expect reversal_needed; nothing is reversed."
+      }
+    }
+  ],
+  "variable": [
+    {
+      "key": "r11469849_account_no",
+      "value": "32802903274",
+      "type": "string"
+    },
+    {
+      "key": "r11469849_amount",
+      "value": "2000000.00",
+      "type": "string"
+    },
+    {
+      "key": "r11469849_cheque_no",
+      "value": "111",
+      "type": "string"
+    },
+    {
+      "key": "r11469849_value_date",
+      "value": "2026-12-14",
+      "type": "string"
+    },
+    {
+      "key": "r11469849_account_type",
+      "value": "CD",
+      "type": "string"
+    },
+    {
+      "key": "r11469850_account_no",
+      "value": "0042-79014657-03",
+      "type": "string"
+    },
+    {
+      "key": "r11469850_amount",
+      "value": "250000.00",
+      "type": "string"
+    },
+    {
+      "key": "r11469850_cheque_no",
+      "value": "125",
+      "type": "string"
+    },
+    {
+      "key": "r11469850_value_date",
+      "value": "2026-12-14",
+      "type": "string"
+    },
+    {
+      "key": "r11469850_account_type",
+      "value": "CD",
+      "type": "string"
+    },
+    {
+      "key": "r11469851_account_no",
+      "value": "1000-0246750063",
+      "type": "string"
+    },
+    {
+      "key": "r11469851_amount",
+      "value": "600000.00",
+      "type": "string"
+    },
+    {
+      "key": "r11469851_cheque_no",
+      "value": "5102320315",
+      "type": "string"
+    },
+    {
+      "key": "r11469851_value_date",
+      "value": "2026-12-14",
+      "type": "string"
+    },
+    {
+      "key": "r11469851_account_type",
+      "value": "CD",
+      "type": "string"
+    }
+  ]
+}

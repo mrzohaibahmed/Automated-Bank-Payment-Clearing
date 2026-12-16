@@ -1,59 +1,22 @@
-"""Command line:
-  python -m app.manage reset-db
-  python -m app.manage check
+"""Command line. Everything here only READS Oracle.
   python -m app.manage make-env
-  python -m app.manage create-user USERNAME --role VIEWER|APPROVER --name "Full Name" [--temporary]
-  python -m app.manage set-password USERNAME [--temporary]
-      --temporary: generate a temporary password (printed once); the user must
-      choose their own password at their next login
-  python -m app.manage reconcile --date 2026-12-11 [--dir FOLDER] [--file F.csv ...]
-      import that day's bank statements (default folder: statements/<date>) and
-      print the per-account reconciliation
+      create .env with a random secret per bank and empty Oracle settings
+  python -m app.manage check-oracle
+      connect, confirm the TEST database, REMITTED count/total per account, mode
+  python -m app.manage clear-api
+      ARP_CASHBOOK.clear's parameters from ALL_ARGUMENTS, and which overload would be used
+  python -m app.manage shadow-test
+      list every REMITTED receipt and what a bank credit exactly matching it would get
+      (would_clear / ambiguous / ...), using the same rules as the webhook. Changes nothing.
 """
 
 import sys
+from datetime import date
 
 from . import db
-
-
-def reset_db() -> int:
-    try:
-        stats = db.reset_database()
-    except db.SeedCheckError as exc:
-        print(exc, file=sys.stderr)
-        return 1
-    print(f"Database rebuilt: {db.db_path()}")
-    print(f"Seed self-check passed: {stats['remitted_count']} REMITTED, "
-          f"total {stats['remitted_total']:,}, {stats['reversed_count']} REVERSED, "
-          f"{stats['cleared_count']} CLEARED")
-    if stats.get("users_kept"):
-        print(f"Kept {stats['users_kept']} login account(s); everyone must log in again.")
-    return 0
-
-
-def check() -> int:
-    conn = db.connect()
-    try:
-        r = db.report(conn)
-    finally:
-        conn.close()
-    print("1. Records by status (expect CLEARED 1, REMITTED 50, REVERSED 1)")
-    for row in r["by_status"]:
-        print(f"   {row['status']:<9} {row['n']:>3}")
-    print("2. REMITTED by bank and account type (expect 12 rows)")
-    for row in r["by_account"]:
-        print(f"   {row['remit_bank']:<7} {row['account_type']:<4} {row['n']:>3} {row['total']:>16,}")
-    print("3. REMITTED by payment mode")
-    for row in r["by_mode"]:
-        print(f"   {row['payment_mode']:<7} {row['n']:>3}  no bank_ref: {row['no_bank_ref']}")
-    print("4. Ambiguous groups (same account + amount + receipt date)")
-    for row in r["ambiguous"]:
-        print(f"   {row['remit_bank']:<7} {row['remit_account']} {row['amount']:>14,} "
-              f"{row['receipt_date']}  {', '.join(row['col_nos'])}")
-    print("5. Other tables")
-    for row in r["tables"]:
-        print(f"   {row['table']:<13} {row['n']:>3}")
-    return 0
+from .config import ConfigError
+from .matching import match
+from .models import BankTxn, SourceDataError
 
 
 def make_env() -> int:
@@ -66,203 +29,197 @@ def make_env() -> int:
         print(f"{ENV_FILE} already exists; not overwritten. Delete it first to regenerate.",
               file=sys.stderr)
         return 1
-    lines = ["# Per-bank webhook secrets (HMAC-SHA256). Keep private; never commit.",
-             "# Each bank must be given its own secret through a secure channel."]
+    lines = ["# Per-bank webhook secrets (HMAC-SHA256). Keep private; never commit."]
     lines += [f"{secret_env_name(code)}={secrets.token_hex(32)}" for code in BANK_SLUGS.values()]
-    lines += ["", "# dev = development laptop: switches on the Test Bank page and Reset demo data.",
-              "# On any production or shared server, delete this line (unset = production).",
-              "APP_ENV=dev"]
+    lines += ["", "# Oracle EBS TEST only - never production. Read-only user:",
+              "ORA_USER=", "ORA_PASSWORD=", "ORA_DSN=", "ORA_TEST_DB_NAME=",
+              "# Host name of the TEST database server (sys_context SERVER_HOST)",
+              "ORA_TEST_SERVER_HOST=",
+              "# Optional: Oracle Instant Client folder = thick mode (for DPY-3015). Empty = thin.",
+              "ORA_CLIENT_LIB=",
+              "EBS_SCHEMA=APPS", "EBS_ORG_ID=82",
+              "# BANK:ACCOUNT_NUMBER:REMIT_BANK_ACCT_USE_ID, comma separated. Use ids:",
+              "#   ABL 11268, MCB 11272, UBL 11271 and 10063, HBL 11269, MEEZAN 10070, BOK 10059, JS 11273",
+              "#   A bank may have several accounts. Numbers compare as digits without leading zeros.",
+              "BANK_ACCOUNTS=", "",
+              "# Write mode: ALLOW_EBS_WRITE=true AND the clearing credentials below",
+              "ALLOW_EBS_WRITE=false", "ORA_CLEAR_USER=", "ORA_CLEAR_PASSWORD=",
+              "# Set to the dedicated integration user (e.g. KCCL_BANK_MATCHER, resp 51258) "
+              "created by the Oracle team.",
+              "# Never a named person's login (1111 is refused).", "EBS_USER_ID=",
+              "EBS_RESP_ID=51258", "EBS_RESP_APPL_ID=222", "",
+              "# Demo page at /demo (this computer only). Never true on a production server.",
+              "DEMO_ENABLED=false"]
     ENV_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
     print(f"Created {ENV_FILE} with a random secret for each of the {len(BANK_SLUGS)} banks.")
     return 0
 
 
-def create_user(argv: list[str]) -> int:
-    """Create a login. The password is typed twice (hidden), or read from stdin if piped."""
-    import argparse
-    import getpass
-    import re
-    import sqlite3
-
-    from . import auth
-
-    p = argparse.ArgumentParser(prog="python -m app.manage create-user")
-    p.add_argument("username", help="lowercase letters, digits, . _ - (max 40)")
-    p.add_argument("--role", required=True, choices=auth.ROLES)
-    p.add_argument("--name", required=True, help="full name shown on the page")
-    p.add_argument("--temporary", action="store_true",
-                   help="generate a temporary password; it must be changed at first login")
-    a = p.parse_args(argv)
-    username = a.username.strip().lower()
-    if not re.fullmatch(r"[a-z][a-z0-9._-]{0,39}", username):
-        print("Username must start with a letter and use only a-z 0-9 . _ - (max 40).", file=sys.stderr)
-        return 2
-    if a.temporary:
-        pw = auth.temporary_password()
-    elif sys.stdin.isatty():
-        pw = getpass.getpass(f"Password for {username} (min {auth.MIN_PASSWORD_LENGTH} chars): ")
-        if getpass.getpass("Repeat password: ") != pw:
-            print("Passwords don't match.", file=sys.stderr)
-            return 2
-    else:
-        pw = sys.stdin.readline().rstrip("\r\n")
+def _connect():
+    """Settings after connecting, or None after printing why not. Never prints a password."""
     try:
-        hashed = auth.hash_password(pw)
-    except ValueError as exc:
-        print(exc, file=sys.stderr)
-        return 2
-    conn = db.connect()
-    try:
-        with db.transaction(conn):
-            db.create_user(conn, username=username, full_name=a.name.strip(), password_hash=hashed,
-                           role=a.role, created_at=db.now_utc(), must_change_password=a.temporary)
-            db.add_audit(conn, actor="manage", action="SEED", decision="NONE",
-                         reason=f"User {username} created with role {a.role}"
-                                + (" (temporary password)" if a.temporary else ""))
-    except sqlite3.IntegrityError:
-        print(f"User {username} already exists.", file=sys.stderr)
+        s = db.settings()
+        print(f"Connecting to {s.dsn} as {s.user} ({s.driver})...")
+        return db.start(s)
+    except ConfigError as exc:
+        print(f"  REFUSED: {exc}", file=sys.stderr)
+    except Exception as exc:  # noqa: BLE001  (oracledb errors: DPY-/ORA- codes)
+        print(f"  Could not connect: {exc}", file=sys.stderr)
+    return None
+
+
+GRANTS_HINT = ("  ORA-00942 usually means a SELECT grant (or synonym) is missing for "
+               "AR_CASH_RECEIPTS_ALL or AR_CASH_RECEIPT_HISTORY_ALL.")
+
+
+def check_oracle() -> int:
+    s = _connect()
+    if s is None:
         return 1
-    finally:
-        conn.close()
-    print(f"Created {a.role} {username} ({a.name.strip()}).")
-    if a.temporary:
-        print(f"Temporary password: {pw}")
-        print("It is shown only now. The user must choose their own password at first login.")
-    return 0
-
-
-def _read_new_password(username: str) -> str | None:
-    """Typed twice (hidden) at a keyboard, or one line from stdin if piped. None = mismatch."""
-    import getpass
-
-    from . import auth
-    if sys.stdin.isatty():
-        pw = getpass.getpass(f"New password for {username} (min {auth.MIN_PASSWORD_LENGTH} chars): ")
-        if getpass.getpass("Repeat password: ") != pw:
-            return None
-        return pw
-    return sys.stdin.readline().rstrip("\r\n")
-
-
-def set_password(argv: list[str]) -> int:
-    """Change a user's password and log them out everywhere."""
-    import argparse
-
-    from . import auth
-
-    p = argparse.ArgumentParser(prog="python -m app.manage set-password")
-    p.add_argument("username")
-    p.add_argument("--temporary", action="store_true",
-                   help="generate a temporary password; it must be changed at next login")
-    a = p.parse_args(argv)
-    username = a.username.strip().lower()
-    conn = db.connect()
     try:
-        if db.get_user(conn, username) is None:
-            print(f"No user {username}.", file=sys.stderr)
-            return 1
-    finally:
-        conn.close()
-    pw = auth.temporary_password() if a.temporary else _read_new_password(username)
-    if pw is None:
-        print("Passwords don't match. Nothing was changed.", file=sys.stderr)
-        return 2
-    try:
-        hashed = auth.hash_password(pw)
-    except ValueError as exc:
-        print(f"{exc}. Nothing was changed.", file=sys.stderr)
-        return 2
-    conn = db.connect()
-    try:
-        with db.transaction(conn):
-            if db.set_password_hash(conn, username, hashed, must_change_password=a.temporary) != 1:
-                print(f"No user {username}.", file=sys.stderr)
+        with db.connection() as conn:
+            names = db.check_test_database(conn, s)
+            print(f"  Connected. Database {names[0]}, container {names[1]}, server {names[2]}: "
+                  "the TEST database.")
+            print(f"  EBS tables via schema {s.ebs_schema}; org_id {s.org_id}; {db.CURRENCY} only")
+            try:
+                n, total = db.remitted_summary(conn, s)
+                per = [(b, a, u, *db.remitted_summary(conn, s, u)) for (b, a), u in s.accounts.items()]
+            except Exception as exc:  # noqa: BLE001
+                print(f"  Could not read the EBS receipt tables: {exc}\n{GRANTS_HINT}", file=sys.stderr)
                 return 1
-            ended = db.delete_sessions_for_user(conn, username)
-            db.add_audit(conn, actor="manage", action="PASSWORD_CHANGED", decision="NONE",
-                         reason=f"Password changed for user {username}"
-                                + (" (temporary; must change at next login)" if a.temporary else "")
-                                + f"; {ended} session(s) ended")
+        print(f"  REMITTED receipts: {n:,}   total {total:,.2f}")
+        print(f"  On the {len(per)} account(s) in BANK_ACCOUNTS:")
+        for bank, acct, uid, an, at in per:
+            print(f"    {bank:<7}{acct:<22}use id {uid:<8}{an:>7,}{at:>20,.2f}")
+        print(f"  Mode: {s.mode}" + (f" (clearing as {s.clear.user}, ARP_CASHBOOK.clear checked)"
+                                     if s.clear else f" ({s.shadow_reason})"))
     finally:
-        conn.close()
-    if a.temporary:
-        print(f"Temporary password for {username}: {pw}")
-        print("It is shown only now. They must choose their own password at next login.")
-    else:
-        print(f"Password changed for {username}. They must log in again with the new password.")
+        db.stop()
     return 0
 
 
-def reconcile(argv: list[str]) -> int:
-    """Import the day's statement CSVs and print the per-account summary."""
-    import argparse
-    from datetime import date
-    from pathlib import Path
-
-    from . import recon
-    from .config import STATEMENTS_DIR
-
-    p = argparse.ArgumentParser(prog="python -m app.manage reconcile")
-    p.add_argument("--date", required=True, type=date.fromisoformat)
-    p.add_argument("--dir", type=Path, default=None, help="folder of CSVs (default statements/<date>)")
-    p.add_argument("--file", type=Path, action="append", default=[], help="a CSV (repeatable)")
-    a = p.parse_args(argv)
-    files = list(a.file)
-    if not files:
-        folder = a.dir or STATEMENTS_DIR / a.date.isoformat()
-        files = sorted(folder.glob("*.csv")) if folder.is_dir() else []
-        if not files:
-            print(f"No statement CSVs in {folder}. Generate test ones with: "
-                  f"python -m app.fakebank statement --date {a.date}", file=sys.stderr)
-            return 1
-    failed = 0
-    for f in files:
-        try:
-            r = recon.import_file(f.read_bytes(), f.name, "manage")
-        except recon.StatementError as exc:
-            print(f"{f.name}: {exc}", file=sys.stderr)
-            failed += 1
-            continue
-        if r.statement_date != a.date:
-            print(f"{f.name}: note, statement date is {r.statement_date}, not {a.date}")
-        diffs = ", ".join(f"{k.removeprefix('RECON_')} {v}" for k, v in r.differences.items() if v)
-        print(f"{f.name}: {r.lines} lines, {r.matched} matched, {r.differences_n} differences"
-              + (f" ({diffs})" if diffs else "") + f"; {r.new_review_items} new HIGH review items")
-
-    conn = db.connect()
+def clear_api() -> int:
+    """Show ARP_CASHBOOK.clear's real parameters (clearing user if set, else the read user)."""
+    s = _connect()
+    if s is None:
+        return 1
     try:
-        rows = recon.day_summary(conn, a.date)
+        with db.connection("clear" if s.clear else "read") as conn:
+            args = db.cashbook_clear_arguments(conn, s)
     finally:
-        conn.close()
-    print(f"\nReconciliation for value date {a.date}")
-    head = f"  {'Bank':<7}{'Account':<12}{'Type':<5}{'Statement credits':>19}{'System cleared':>17}{'Difference':>14}  Open"
-    print(head)
-    print("  " + "-" * (len(head) - 2))
-    for r in rows:
-        if not r["run"]:
-            if r["cleared_total"]:
-                print(f"  {r['bank']:<7}{r['account_no']:<12}{r['account_type']:<5}{'(no statement)':>19}"
-                      f"{r['cleared_total']:>17,.2f}{'missing':>14}")
-            continue
-        gap = "Equal" if r["equal"] else f"{r['gap']:,.2f}"
-        print(f"  {r['bank']:<7}{r['account_no']:<12}{r['account_type']:<5}{r['statement_total']:>19,.2f}"
-              f"{r['cleared_total']:>17,.2f}{gap:>14}  {r['open_n']}")
-    return 1 if failed else 0
+        db.stop()
+    print(f"\n  {s.ebs_schema}.ARP_CASHBOOK.CLEAR in ALL_ARGUMENTS "
+          f"(as {s.clear.user if s.clear else s.user}):")
+    for a in args:
+        mark = "known" if a["argument_name"] in db.KNOWN_IN else ("default" if a["defaulted"] == "Y" else "")
+        print(f"    overload {a['overload'] or '-':<3} {a['position']!s:>3}  {a['argument_name'] or '(return)':<28}"
+              f"{a['in_out']:<7}{a['data_type']:<12}{mark}")
+    try:
+        call = db.clear_call(args)
+        print(f"\n  Would call overload {call.overload or '-'} with {', '.join(call.in_args)}; "
+              f"outputs {', '.join(call.out_args) or '-'}")
+        return 0
+    except ConfigError as exc:
+        print(f"\n  {exc}", file=sys.stderr)
+        return 1
 
 
-COMMANDS = {"reset-db": reset_db, "check": check, "make-env": make_env}
-USAGE = ("usage: python -m app.manage reset-db | check | make-env | "
-         "create-user USERNAME --role VIEWER|APPROVER --name \"Full Name\" | "
-         "set-password USERNAME | reconcile --date YYYY-MM-DD [--dir FOLDER] [--file F.csv]")
+def shadow_test() -> int:
+    """Every REMITTED receipt, and what a bank credit exactly like it would get."""
+    s = _connect()
+    if s is None:
+        return 1
+    by_use = {u: (b, a) for (b, a), u in s.accounts.items()}
+    counts: dict[str, int] = {}
+    try:
+        with db.connection() as conn:
+            try:
+                rows = db.remitted_receipts(conn, s)
+            except Exception as exc:  # noqa: BLE001
+                print(f"  Could not read the EBS receipt tables: {exc}\n{GRANTS_HINT}", file=sys.stderr)
+                return 1
+            print(f"\n  {len(rows)} REMITTED receipt(s) in org {s.org_id} ({db.CURRENCY}). For each: a bank "
+                  "credit on its account with its amount, cheque no and value date = its deposit date.\n")
+            print(f"  {'RECEIPT_ID':<12}{'RECEIPT_NO':<16}{'USE_ID':<8}{'BANK':<7}{'AMOUNT':>16}  "
+                  f"{'DEPOSIT':<11}{'CHEQUE':<12}{'SFDC':<6}DECISION")
+            for row in rows:
+                try:
+                    r = db.receipt_from_row(row)
+                except SourceDataError as exc:
+                    decision, why = "source_data_problem", str(exc)
+                    counts[decision] = counts.get(decision, 0) + 1
+                    print(f"  {db._text(row.get('cash_receipt_id')) or '-':<12}"
+                          f"{db._text(row.get('receipt_number')) or '-':<16}{'':<8}{'':<7}{'':>16}  "
+                          f"{'':<11}{'':<12}{'':<6}{decision}: {why}")
+                    continue
+                bank_acct = by_use.get(r.remit_bank_acct_use_id)
+                if bank_acct is None:
+                    decision, why = "not_configured", "use id not in BANK_ACCOUNTS"
+                else:
+                    txn = BankTxn(bank=bank_acct[0], txn_id=f"SHADOW-{r.cash_receipt_id}",
+                                  account_no=bank_acct[1], account_type=None, amount=r.amount,
+                                  txn_type="CREDIT", cheque_no=r.cheque_no, value_date=r.deposit_date)
+                    try:
+                        v = match(txn, db.receipts_for(conn, s, r.remit_bank_acct_use_id, r.amount),
+                                  r.remit_bank_acct_use_id)
+                        decision = "would_clear" if v.status == "match" else v.status
+                        why = "" if v.status == "match" else v.reason
+                        if v.status == "match" and v.receipt.cash_receipt_id != r.cash_receipt_id:
+                            decision, why = "WRONG_RECEIPT", f"matched {v.receipt.cash_receipt_id}"
+                    except SourceDataError as exc:
+                        decision, why = "source_data_problem", str(exc)
+                counts[decision] = counts.get(decision, 0) + 1
+                print(f"  {r.cash_receipt_id:<12}{r.receipt_number or '-':<16}{r.remit_bank_acct_use_id:<8}"
+                      f"{bank_acct[0] if bank_acct else '-':<7}{r.amount:>16,.2f}  "
+                      f"{r.deposit_date:%Y-%m-%d} {r.cheque_no or '-':<12}{'yes' if r.sfdc_id else '-':<6}"
+                      f"{decision}{': ' + why if why else ''}")
+    finally:
+        db.stop()
+    print("\n  Summary: " + ", ".join(f"{k} {v}" for k, v in sorted(counts.items())))
+    print(f"  Nothing was changed in EBS (read-only; {date.today():%Y-%m-%d}).")
+    return 0
+
+
+def show_receipt(rid: str) -> int:
+    """One receipt as read from EBS, and the Postman environment values for it. Read-only."""
+    if not rid.isdigit():
+        print("usage: python -m app.manage show-receipt <cash_receipt_id>", file=sys.stderr)
+        return 2
+    s = _connect()
+    if s is None:
+        return 1
+    try:
+        with db.connection() as conn:
+            row = db.receipt_by_id(conn, s, int(rid))
+    finally:
+        db.stop()
+    if row is None:
+        print(f"  Receipt {rid} not found in org {s.org_id} ({db.CURRENCY}).", file=sys.stderr)
+        return 1
+    for k, v in row.items():
+        print(f"  {k:<24}{db._text(v) or '-'}")
+    by_use = {u: (b, a) for (b, a), u in s.accounts.items()}
+    use_id = row.get("remit_bank_acct_use_id")
+    bank_acct = by_use.get(int(use_id)) if use_id is not None else None
+    deposit = row.get("deposit_date")
+    print(f"\n  Postman environment values for request 'Receipt {rid}':")
+    print(f"  r{rid}_account_no  = {bank_acct[1] if bank_acct else '(use id not in BANK_ACCOUNTS)'}")
+    print(f"  r{rid}_amount      = {db._text(row.get('amount')) or ''}")
+    print(f"  r{rid}_cheque_no   = {db._text(row.get('cheque_no')) or ''}")
+    print(f"  r{rid}_value_date  = {deposit:%Y-%m-%d}" if deposit else f"  r{rid}_value_date  =")
+    print("  Nothing was changed in EBS (read-only).")
+    return 0
+
+
+COMMANDS = {"make-env": make_env, "check-oracle": check_oracle, "clear-api": clear_api,
+            "shadow-test": shadow_test}
 
 if __name__ == "__main__":
-    if len(sys.argv) >= 2 and sys.argv[1] == "create-user":
-        sys.exit(create_user(sys.argv[2:]))
-    if len(sys.argv) >= 2 and sys.argv[1] == "set-password":
-        sys.exit(set_password(sys.argv[2:]))
-    if len(sys.argv) >= 2 and sys.argv[1] == "reconcile":
-        sys.exit(reconcile(sys.argv[2:]))
+    if len(sys.argv) == 3 and sys.argv[1] == "show-receipt":
+        sys.exit(show_receipt(sys.argv[2]))
     if len(sys.argv) != 2 or sys.argv[1] not in COMMANDS:
-        print(USAGE, file=sys.stderr)
+        print("usage: python -m app.manage " + " | ".join(COMMANDS)
+              + " | show-receipt <cash_receipt_id>", file=sys.stderr)
         sys.exit(2)
     sys.exit(COMMANDS[sys.argv[1]]())
